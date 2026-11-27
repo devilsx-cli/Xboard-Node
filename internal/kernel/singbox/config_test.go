@@ -229,6 +229,7 @@ func TestBuildInbound_VLESS_Reality(t *testing.T) {
 		Protocol:   "vless",
 		ServerPort: 443,
 		TLS:        2,
+		Flow:       "xtls-rprx-vision",
 		TLSSettings: map[string]interface{}{
 			"private_key": "test-private-key",
 			"short_id":    "abc123",
@@ -237,12 +238,15 @@ func TestBuildInbound_VLESS_Reality(t *testing.T) {
 		},
 	}
 	inbound := buildInbound(testNodeSpec(nc), testUsers, kernel.TLSCert{})
+	users := inbound["users"].([]M)
+	assertMapValue(t, users[0], "flow", "xtls-rprx-vision")
 	tls := inbound["tls"].(M)
 	assertMapValue(t, tls, "enabled", true)
 
 	reality := tls["reality"].(M)
 	assertMapValue(t, reality, "enabled", true)
 	assertMapValue(t, reality, "private_key", "test-private-key")
+	assertMapValue(t, reality, "short_id", []string{"abc123"})
 
 	handshake := reality["handshake"].(M)
 	assertMapValue(t, handshake, "server", "www.example.com")
