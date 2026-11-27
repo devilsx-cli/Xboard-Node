@@ -26,6 +26,7 @@ import (
 	"github.com/cedar2025/xboard-node/internal/monitor"
 	"github.com/cedar2025/xboard-node/internal/nlog"
 	"github.com/cedar2025/xboard-node/internal/tracker"
+	"github.com/google/uuid"
 )
 
 type Service struct {
@@ -59,8 +60,11 @@ type Service struct {
 	pullBackoff    apiBackoff // backoff for panel pull failures
 	pushBackoff    apiBackoff // backoff for panel push failures
 
-	// pushActive prevents overlapping push/pull goroutines.
-	pushActive atomic.Bool
+	// pushMu serializes reporting and protects the unacknowledged traffic batch.
+	pushMu          sync.Mutex
+	pendingReportID string
+	pendingTraffic  map[int][2]int64
+	// pullActive prevents overlapping pull goroutines.
 	pullActive atomic.Bool
 	// pullResults delivers async pullViaAPI results back to the main goroutine.
 	pullResults chan pullResult
@@ -965,38 +969,24 @@ func (s *Service) pushReportAsync() {
 	if !s.sink.SupportsReporting() {
 		return
 	}
-	if !s.pushActive.CompareAndSwap(false, true) {
+	if !s.pushMu.TryLock() {
 		nlog.Core().Debug("push already in progress, skipping")
 		return
 	}
 	if s.pushBackoff.shouldSkip() {
 		nlog.Core().Debug("skipping report due to backoff")
-		s.pushActive.Store(false)
+		s.pushMu.Unlock()
 		return
 	}
 
-	traffic := s.tracker.FlushTraffic()
-	aliveIPs := s.tracker.FlushAliveIPs()
-	online := s.tracker.CurrentOnline()
-	status := monitor.Collect()
-	metrics := s.buildMetrics(status)
-	metrics["kernel_status"] = s.kernel.IsRunning()
-
 	go func() {
-		defer s.pushActive.Store(false)
-		if err := s.sink.Report(controlplane.ReportPayload{Traffic: traffic, Alive: aliveIPs, Online: online, CPU: status.CPU, Mem: [2]uint64{status.MemTotal, status.MemUsed}, Swap: [2]uint64{status.SwapTotal, status.SwapUsed}, Disk: [2]uint64{status.DiskTotal, status.DiskUsed}, Metrics: metrics}); err != nil {
+		defer s.pushMu.Unlock()
+		if err := s.sendReport(); err != nil {
 			nlog.Core().Warn("failed to push report", "error", err)
-			if len(traffic) > 0 {
-				s.tracker.RestoreTraffic(traffic)
-			}
-			if len(aliveIPs) > 0 {
-				s.tracker.RestoreAliveIPs(aliveIPs)
-			}
 			s.pushBackoff.onFailure()
 			return
 		}
 		s.pushBackoff.onSuccess()
-		nlog.ReportPushed(len(traffic), len(online))
 	}()
 }
 
@@ -1005,16 +995,56 @@ func (s *Service) pushReportSync() {
 	if !s.sink.SupportsReporting() {
 		return
 	}
-	traffic := s.tracker.FlushTraffic()
+	s.pushMu.Lock()
+	defer s.pushMu.Unlock()
+
+	hadPending := len(s.pendingTraffic) > 0
+	if err := s.sendReport(); err != nil {
+		nlog.Core().Warn("failed to push final report", "error", err)
+		return
+	}
+	if hadPending && s.tracker.HasTraffic() {
+		if err := s.sendReport(); err != nil {
+			nlog.Core().Warn("failed to push final report", "error", err)
+		}
+	}
+}
+
+// sendReport requires pushMu. New usage stays in the tracker while a batch is retried.
+func (s *Service) sendReport() error {
+	if len(s.pendingTraffic) == 0 {
+		s.pendingTraffic = s.tracker.FlushTraffic()
+		if len(s.pendingTraffic) > 0 {
+			s.pendingReportID = uuid.NewString()
+		}
+	}
 	aliveIPs := s.tracker.FlushAliveIPs()
 	online := s.tracker.CurrentOnline()
 	status := monitor.Collect()
 	metrics := s.buildMetrics(status)
 	metrics["kernel_status"] = s.kernel.IsRunning()
 
-	if err := s.sink.Report(controlplane.ReportPayload{Traffic: traffic, Alive: aliveIPs, Online: online, CPU: status.CPU, Mem: [2]uint64{status.MemTotal, status.MemUsed}, Swap: [2]uint64{status.SwapTotal, status.SwapUsed}, Disk: [2]uint64{status.DiskTotal, status.DiskUsed}, Metrics: metrics}); err != nil {
-		nlog.Core().Warn("failed to push final report", "error", err)
+	if err := s.sink.Report(controlplane.ReportPayload{
+		ReportID: s.pendingReportID,
+		Traffic:  s.pendingTraffic,
+		Alive:    aliveIPs,
+		Online:   online,
+		CPU:      status.CPU,
+		Mem:      [2]uint64{status.MemTotal, status.MemUsed},
+		Swap:     [2]uint64{status.SwapTotal, status.SwapUsed},
+		Disk:     [2]uint64{status.DiskTotal, status.DiskUsed},
+		Metrics:  metrics,
+	}); err != nil {
+		if len(aliveIPs) > 0 {
+			s.tracker.RestoreAliveIPs(aliveIPs)
+		}
+		return err
 	}
+
+	nlog.ReportPushed(len(s.pendingTraffic), len(online))
+	s.pendingReportID = ""
+	s.pendingTraffic = nil
+	return nil
 }
 
 // buildMetrics aggregates node-level metrics to be reported to the panel.
