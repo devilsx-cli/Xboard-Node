@@ -1,6 +1,7 @@
 package xray
 
 import (
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -133,6 +134,32 @@ func TestLimitDispatcher_GetConnectionState(t *testing.T) {
 	}
 	if len(aliveIPs[2]) != 1 {
 		t.Errorf("user 2 IPs: got %d, want 1", len(aliveIPs[2]))
+	}
+}
+
+func TestLimitDispatcherReportsWhileLimitedConnectionsChange(t *testing.T) {
+	dispatcher := newTestDispatcher()
+	email := userEmail(1)
+	dispatcher.UpdateLimits(map[string]int{email: 1}, map[string]int{email: 1}, nil)
+
+	var workers sync.WaitGroup
+	for range 2 {
+		workers.Go(func() {
+			for range 1000 {
+				if dispatcher.checkDeviceLimit(email, "127.0.0.1", true) {
+					t.Error("the same IP should stay within the device limit")
+					return
+				}
+				dispatcher.delConn(email, "127.0.0.1")
+			}
+		})
+	}
+	for range 1000 {
+		dispatcher.GetConnectionState()
+	}
+	workers.Wait()
+	if alive, _ := dispatcher.GetConnectionState(); len(alive) != 0 {
+		t.Fatalf("closed connections remain tracked: %+v", alive)
 	}
 }
 
