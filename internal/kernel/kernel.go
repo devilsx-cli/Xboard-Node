@@ -119,8 +119,7 @@ func ComputeHash(nc *model.NodeSpec, users []model.UserSpec) string {
 }
 
 // UserDiff computes which users to add and which to remove when transitioning
-// from oldUsers to newUsers. This is a pure helper used by callers; kernels
-// may also use it internally.
+// from oldUsers to newUsers. A UUID change replaces the account for the same ID.
 func UserDiff(oldUsers, newUsers []model.UserSpec) (toAdd, toRemove []model.UserSpec) {
 	oldMap := make(map[int]model.UserSpec, len(oldUsers))
 	for _, u := range oldUsers {
@@ -138,7 +137,7 @@ func UserDiff(oldUsers, newUsers []model.UserSpec) (toAdd, toRemove []model.User
 		}
 	}
 	for _, u := range oldUsers {
-		if _, exists := newMap[u.ID]; !exists {
+		if next, exists := newMap[u.ID]; !exists || next.UUID != u.UUID {
 			toRemove = append(toRemove, u)
 		}
 	}

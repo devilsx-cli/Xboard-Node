@@ -465,21 +465,25 @@ func (x *Xray) UpdateUsers(users []model.UserSpec) (added, removed int, err erro
 
 	ctx := context.Background()
 
+	accounts := make([]*protocol.MemoryUser, 0, len(toAdd))
+	for _, u := range toAdd {
+		account, err := toMemoryUser(proto, nc, u)
+		if err != nil {
+			return 0, 0, fmt.Errorf("prepare xray user %d: %w", u.ID, err)
+		}
+		accounts = append(accounts, account)
+	}
+
 	// Remove first, then add (order matters for UUID changes on same ID)
 	for _, u := range toRemove {
 		email := userEmail(u.ID)
 		if err := um.RemoveUser(ctx, email); err != nil {
-			nlog.Core().Debug("xray: RemoveUser skipped in UpdateUsers", "user", u.ID, "error", err)
+			return 0, 0, fmt.Errorf("remove xray user %d: %w", u.ID, err)
 		}
 	}
-	for _, u := range toAdd {
-		mu, err := toMemoryUser(proto, nc, u)
-		if err != nil {
-			nlog.Core().Warn("xray: skip user in UpdateUsers", "user", u.ID, "error", err)
-			continue
-		}
-		if err := um.AddUser(ctx, mu); err != nil {
-			nlog.Core().Warn("xray: AddUser failed in UpdateUsers", "user", u.ID, "error", err)
+	for _, account := range accounts {
+		if err := um.AddUser(ctx, account); err != nil {
+			return 0, 0, fmt.Errorf("add xray user %s: %w", account.Email, err)
 		}
 	}
 
