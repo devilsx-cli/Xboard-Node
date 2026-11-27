@@ -806,8 +806,8 @@ func (x *Xray) updateBandwidthLimits(users []model.UserSpec) {
 	}
 }
 
-// updateDispatcherLimits configures the LimitDispatcher with per-user
-// device-limit admission metadata only. Speed limits are enforced by the
+// updateDispatcherLimits refreshes credential admission and device limits.
+// Speed limits are enforced by the
 // patched xray-core bandwidth feature.
 func (x *Xray) updateDispatcherLimits(users []model.UserSpec) {
 	dispatchers := x.activeDispatchers()
@@ -817,6 +817,10 @@ func (x *Xray) updateDispatcherLimits(users []model.UserSpec) {
 
 	emailToUID := make(map[string]int, len(users)*2)
 	deviceLimits := make(map[string]int)
+	x.mu.Lock()
+	config := x.nodeConfig
+	x.mu.Unlock()
+	accounts := make(map[string]protocol.Account)
 
 	for _, u := range users {
 		email := userEmail(u.ID)
@@ -826,10 +830,16 @@ func (x *Xray) updateDispatcherLimits(users []model.UserSpec) {
 			deviceLimits[email] = u.DeviceLimit
 			deviceLimits[u.UUID] = u.DeviceLimit
 		}
+		if config != nil {
+			if user, err := toMemoryUser(config.Protocol, config, u); err == nil {
+				accounts[email] = user.Account
+				accounts[u.UUID] = user.Account
+			}
+		}
 	}
 
 	for _, ld := range dispatchers {
-		ld.UpdateLimits(emailToUID, deviceLimits, nil)
+		ld.UpdateLimits(emailToUID, deviceLimits, accounts)
 	}
 }
 

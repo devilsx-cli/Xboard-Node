@@ -8,6 +8,7 @@ import (
 
 	"github.com/cedar2025/xboard-node/internal/cert"
 	"github.com/cedar2025/xboard-node/internal/config"
+	"github.com/cedar2025/xboard-node/internal/controlplane"
 	"github.com/cedar2025/xboard-node/internal/kernel"
 	"github.com/cedar2025/xboard-node/internal/limiter"
 	"github.com/cedar2025/xboard-node/internal/model"
@@ -125,6 +126,32 @@ func TestRemovingLastUserRevokesBeforeStoppingKernel(t *testing.T) {
 	s.applyUserDelta(context.Background(), "remove", []model.UserSpec{{ID: user.ID}})
 	if k.running || k.updateCalls != 1 {
 		t.Fatal("the kernel must stop after revoking the last user")
+	}
+}
+
+type testUserETagSource struct {
+	controlplane.Source
+	resets int
+}
+
+func (s *testUserETagSource) ResetUserETag() { s.resets++ }
+
+func TestStaleRESTUsersCannotRestoreRotatedCredentials(t *testing.T) {
+	k := &fakeKernel{running: true}
+	s := newTestService(k)
+	s.lastConfig = &model.NodeSpec{Protocol: "vless"}
+	source := &testUserETagSource{}
+	s.source = source
+	old := []model.UserSpec{{ID: 1, UUID: "old"}}
+	current := []model.UserSpec{{ID: 1, UUID: "new"}}
+	s.updateUserState(old)
+	stale := pullResult{users: old, userHash: computeUserHash(old), userRevision: s.userRevision}
+	s.handleWSEvent(context.Background(), controlplane.Event{
+		Type: controlplane.EventSyncUserDelta, DeltaAction: "add", DeltaUsers: current,
+	})
+	s.applyPullResult(context.Background(), stale)
+	if k.updateCalls != 1 || s.lastUsers[0].UUID != "new" || source.resets != 1 {
+		t.Fatalf("stale poll reactivated old credentials or was not invalidated: %+v", s.lastUsers)
 	}
 }
 

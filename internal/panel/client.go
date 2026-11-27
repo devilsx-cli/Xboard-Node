@@ -37,6 +37,7 @@ type Client struct {
 	httpClient *http.Client
 
 	configETag string
+	userETagMu sync.Mutex
 	userETag   string
 
 	apiSuccess atomic.Uint64
@@ -258,7 +259,10 @@ func (c *Client) GetConfig() (*NodeConfig, error) {
 
 // GetUsers fetches available users. Returns nil if not modified (304).
 func (c *Client) GetUsers() ([]User, error) {
-	resp, err := c.doRequest("GET", c.userPath(), nil, c.userETag)
+	c.userETagMu.Lock()
+	etag := c.userETag
+	c.userETagMu.Unlock()
+	resp, err := c.doRequest("GET", c.userPath(), nil, etag)
 	if err != nil {
 		return nil, fmt.Errorf("get users: %w", err)
 	}
@@ -278,7 +282,9 @@ func (c *Client) GetUsers() ([]User, error) {
 	}
 
 	if etag := resp.Header.Get("ETag"); etag != "" {
+		c.userETagMu.Lock()
 		c.userETag = etag
+		c.userETagMu.Unlock()
 	}
 	return usersResp.Users, nil
 }
@@ -321,7 +327,13 @@ func (c *Client) PushStatus(cpu float64, mem, swap, disk [2]uint64) error {
 // ResetETags clears cached ETags, forcing full responses
 func (c *Client) ResetETags() {
 	c.configETag = ""
+	c.ResetUserETag()
+}
+
+func (c *Client) ResetUserETag() {
+	c.userETagMu.Lock()
 	c.userETag = ""
+	c.userETagMu.Unlock()
 }
 
 // GetMachineNodes fetches the list of active nodes bound to this machine.

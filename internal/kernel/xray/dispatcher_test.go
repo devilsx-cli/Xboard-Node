@@ -36,18 +36,14 @@ func TestLimitDispatcher_DeviceLimitCheck(t *testing.T) {
 
 	emailToUID := make(map[string]int)
 	deviceLimits := make(map[string]int)
-	speedLimits := make(map[string]int)
 	for _, u := range users {
 		email := userEmail(u.ID)
 		emailToUID[email] = u.ID
 		if u.DeviceLimit > 0 {
 			deviceLimits[email] = u.DeviceLimit
 		}
-		if u.SpeedLimit > 0 {
-			speedLimits[email] = u.SpeedLimit
-		}
 	}
-	ld.UpdateLimits(emailToUID, deviceLimits, speedLimits)
+	ld.UpdateLimits(emailToUID, deviceLimits, nil)
 
 	email1 := userEmail(1)
 
@@ -309,5 +305,34 @@ func TestLimitDispatcherRevokesOnlyRemovedUserLinks(t *testing.T) {
 	}
 	if _, _, _, err := ld.identifyAndCheck(oldCtx, net.Destination{}); err == nil {
 		t.Fatal("already authenticated session could still dispatch after revocation")
+	}
+}
+
+func TestLimitDispatcherRejectsOldCredentialOnReusedTransport(t *testing.T) {
+	ld := newTestDispatcher()
+	ld.managedInbound = "vless-in"
+	makeUser := func(uuid string) *protocol.MemoryUser {
+		t.Helper()
+		user, err := toMemoryUser("vless", &model.NodeSpec{}, model.UserSpec{ID: 1, UUID: uuid})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return user
+	}
+	old := makeUser("11111111-1111-4111-8111-111111111111")
+	current := makeUser("22222222-2222-4222-8222-222222222222")
+	members := map[string]int{old.Email: 1}
+	ld.UpdateLimits(members, nil, map[string]protocol.Account{old.Email: old.Account})
+	inbound := &session.Inbound{Tag: "vless-in", User: old}
+	if !ld.userAllowedLocked(inbound, old.Email) {
+		t.Fatal("active credential was rejected")
+	}
+	ld.UpdateLimits(members, nil, map[string]protocol.Account{current.Email: current.Account})
+	if ld.userAllowedLocked(inbound, old.Email) {
+		t.Fatal("the old credential remained usable on an authenticated transport")
+	}
+	inbound.User = current
+	if !ld.userAllowedLocked(inbound, current.Email) {
+		t.Fatal("the refreshed credential was rejected")
 	}
 }

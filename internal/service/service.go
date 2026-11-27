@@ -75,6 +75,7 @@ type Service struct {
 	wsCancel         context.CancelFunc             // cancels the WS client goroutine
 	wsDisconnectAt   time.Time                      // when WS last disconnected (zero if connected)
 	wsResyncPending  atomic.Bool
+	userRevision     uint64 // owned by the service event loop
 	machineMailbox   *controlplane.NodeMailbox
 	machineMailboxCh <-chan struct{}
 
@@ -84,11 +85,12 @@ type Service struct {
 
 // pullResult carries the outcome of an async pullViaAPI back to the main goroutine.
 type pullResult struct {
-	config      *model.NodeSpec
-	users       []model.UserSpec
-	configHash  string
-	userHash    string
-	certChanged bool
+	config       *model.NodeSpec
+	users        []model.UserSpec
+	configHash   string
+	userHash     string
+	userRevision uint64
+	certChanged  bool
 }
 
 // apiBackoff implements simple exponential backoff for API failures.
@@ -490,6 +492,11 @@ func (s *Service) handleWSStatus(ctx context.Context, status controlplane.Status
 //     If WS is now disabled, stop the WS client and switch to REST-only.
 //     If WS config changed (different URL/channel), restart with new config.
 func (s *Service) wsDiscovery(ctx context.Context) {
+	if s.wsClient != nil && s.wsClient.IsConnected() {
+		// Reconcile periodically in case a revocation was missed while WS stayed up.
+		s.pullViaAPIAsync(ctx)
+		return
+	}
 	if !s.source.SupportsDiscovery() {
 		return
 	}
@@ -600,6 +607,7 @@ func (s *Service) pullViaAPIAsync(ctx context.Context) {
 	}
 
 	currentConfigHash := s.lastConfigHash
+	userRevision := s.userRevision
 	certChanged := s.cert.CertRenewed()
 
 	go func() {
@@ -612,7 +620,7 @@ func (s *Service) pullViaAPIAsync(ctx context.Context) {
 		}
 		s.pullBackoff.onSuccess()
 
-		result := pullResult{certChanged: certChanged}
+		result := pullResult{certChanged: certChanged, userRevision: userRevision}
 		if snapshot.Config != nil {
 			result.config = snapshot.Config
 			result.configHash = computeConfigHash(snapshot.Config)
@@ -644,6 +652,12 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 	} else if result.certChanged && s.lastConfig != nil {
 		s.applyKernelConfig(s.lastConfig)
 	}
+	if result.users != nil && result.userRevision != s.userRevision {
+		if source, ok := s.source.(interface{ ResetUserETag() }); ok {
+			source.ResetUserETag()
+		}
+		return
+	}
 	if result.users != nil && result.userHash != s.lastUserHash {
 		s.applyUserUpdate(ctx, result.users, result.userHash)
 	}
@@ -667,6 +681,7 @@ func (s *Service) prepareUserState(users []model.UserSpec) (prevUsers []model.Us
 	prevUsers = append([]model.UserSpec(nil), s.lastUsers...)
 	s.metricsMu.RUnlock()
 	prevHash = s.lastUserHash
+	s.userRevision++
 
 	s.limiter.UpdateUsers(users)
 	s.speedTracker.UpdateBuckets()

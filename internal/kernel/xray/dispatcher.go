@@ -13,6 +13,7 @@ import (
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/transport"
@@ -75,6 +76,7 @@ type LimitDispatcher struct {
 	deviceLimits   map[string]int            // email → max devices
 	emailToUID     map[string]int            // email → panel user ID
 	managedInbound string
+	accounts       map[string]protocol.Account
 	activeLinks    map[string]map[*closeTrackingWriter]func()
 
 	// unlimitedIPs: users without device limit — sync.Map for lock-free access.
@@ -219,7 +221,14 @@ func (d *LimitDispatcher) trackLink(ctx context.Context, link *transport.Link, e
 }
 
 func (d *LimitDispatcher) userAllowedLocked(inbound *session.Inbound, email string) bool {
-	return inbound == nil || d.managedInbound == "" || inbound.Tag != d.managedInbound || d.emailToUID == nil || d.emailToUID[email] != 0
+	if inbound == nil || d.managedInbound == "" || inbound.Tag != d.managedInbound || d.emailToUID == nil {
+		return true
+	}
+	if d.emailToUID[email] == 0 {
+		return false
+	}
+	account := d.accounts[email]
+	return account == nil || (inbound.User != nil && inbound.User.Account != nil && account.Equals(inbound.User.Account))
 }
 
 // ─── features.Feature (delegated) ───────────────────────────────────────────
@@ -242,11 +251,13 @@ func (d *LimitDispatcher) Close() error {
 
 // ─── Limit management (called by Xray kernel) ──────────────────────────────
 
-func (d *LimitDispatcher) UpdateLimits(emailToUID map[string]int, deviceLimits, _ map[string]int) {
+func (d *LimitDispatcher) UpdateLimits(emailToUID map[string]int, deviceLimits map[string]int, accounts map[string]protocol.Account) {
 	d.mu.Lock()
 	var revoked []func()
 	for email, links := range d.activeLinks {
-		if d.emailToUID[email] != 0 && emailToUID[email] == 0 {
+		old, current := d.accounts[email], accounts[email]
+		if (d.emailToUID[email] != 0 && emailToUID[email] == 0) ||
+			(old != nil && current != nil && !old.Equals(current)) {
 			for _, closeLink := range links {
 				revoked = append(revoked, closeLink)
 			}
@@ -254,6 +265,7 @@ func (d *LimitDispatcher) UpdateLimits(emailToUID map[string]int, deviceLimits, 
 	}
 	d.emailToUID = emailToUID
 	d.deviceLimits = deviceLimits
+	d.accounts = accounts
 	d.mu.Unlock()
 	for _, closeLink := range revoked {
 		closeLink()
