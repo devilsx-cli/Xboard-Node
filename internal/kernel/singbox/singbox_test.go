@@ -11,6 +11,7 @@ import (
 	"github.com/cedar2025/xboard-node/internal/config"
 	"github.com/sagernet/sing-box/adapter"
 	singM "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
 	"golang.org/x/time/rate"
 )
 
@@ -69,14 +70,15 @@ func (c *testConn) SetWriteDeadline(time.Time) error { return nil }
 
 func testInboundContext(uuid, ip string) adapter.InboundContext {
 	return adapter.InboundContext{
-		User:   uuid,
-		Source: singM.Socksaddr{Addr: netip.MustParseAddr(ip)},
+		User:    uuid,
+		Source:  singM.Socksaddr{Addr: netip.MustParseAddr(ip)},
+		Inbound: "vless-in",
 	}
 }
 
 func TestConnTrackerRoutedConnectionTracksTrafficAndAliveIPs(t *testing.T) {
 	tracker := NewConnTracker(0)
-	tracker.SetUserMap(map[string]int{"uuid-1": 1})
+	tracker.SetUserMap(map[string]int{"uuid-1": 1}, "vless-in")
 	base := &testConn{reads: [][]byte{[]byte("hello")}}
 
 	wrapped := tracker.RoutedConnection(context.Background(), base, testInboundContext("uuid-1", "1.1.1.1"), nil, nil)
@@ -118,7 +120,7 @@ func TestConnTrackerRoutedConnectionTracksTrafficAndAliveIPs(t *testing.T) {
 
 func TestConnTrackerRoutedConnectionRejectsWhenDeviceLimitExceeded(t *testing.T) {
 	tracker := NewConnTracker(0)
-	tracker.SetUserMap(map[string]int{"uuid-1": 1})
+	tracker.SetUserMap(map[string]int{"uuid-1": 1}, "vless-in")
 	tracker.SetDeviceLimitFunc(func(uuid string) (int, bool) {
 		if uuid != "uuid-1" {
 			return 0, false
@@ -144,7 +146,7 @@ func TestConnTrackerRoutedConnectionRejectsWhenDeviceLimitExceeded(t *testing.T)
 
 func TestConnTrackerCheckDeviceGateMergesFreshGlobalDevices(t *testing.T) {
 	tracker := NewConnTracker(0)
-	tracker.SetUserMap(map[string]int{"uuid-1": 1})
+	tracker.SetUserMap(map[string]int{"uuid-1": 1}, "vless-in")
 	us := tracker.users[1]
 	us.addConn("1.1.1.1")
 	tracker.UpdateGlobalDevices(map[int][]string{1: {"9.9.9.9"}})
@@ -165,7 +167,7 @@ func TestConnTrackerCheckDeviceGateMergesFreshGlobalDevices(t *testing.T) {
 
 func TestConnTrackerCloseByIDClosesTrackedConnection(t *testing.T) {
 	tracker := NewConnTracker(0)
-	tracker.SetUserMap(map[string]int{"uuid-1": 1})
+	tracker.SetUserMap(map[string]int{"uuid-1": 1}, "vless-in")
 	base := &testConn{}
 	wrapped := tracker.RoutedConnection(context.Background(), base, testInboundContext("uuid-1", "1.1.1.1"), nil, nil)
 	tracked, ok := wrapped.(*trackedConn)
@@ -182,7 +184,7 @@ func TestConnTrackerCloseByIDClosesTrackedConnection(t *testing.T) {
 
 func TestConnTrackerRateLimitHonorsContextCancellation(t *testing.T) {
 	tracker := NewConnTracker(0)
-	tracker.SetUserMap(map[string]int{"uuid-1": 1})
+	tracker.SetUserMap(map[string]int{"uuid-1": 1}, "vless-in")
 	tracker.SetSpeedLimitFunc(func(uuid string) *rate.Limiter {
 		if uuid != "uuid-1" {
 			return nil
@@ -211,5 +213,47 @@ func TestConnTrackerRateLimitHonorsContextCancellation(t *testing.T) {
 	cancelWrite()
 	if n, err := writeTracked.Write([]byte("a")); !errors.Is(err, context.Canceled) || n != 0 {
 		t.Fatalf("second Write() = (%d, %v), want (0, context canceled)", n, err)
+	}
+}
+
+type testPacketConn struct {
+	N.PacketConn
+	closed bool
+}
+
+func (c *testPacketConn) Close() error {
+	c.closed = true
+	return nil
+}
+
+func TestConnTrackerRevokesTCPAndUDPWithoutClosingOtherUsers(t *testing.T) {
+	ctx := context.Background()
+	tracker := NewConnTracker(0)
+	tracker.SetUserMap(map[string]int{"exhausted": 1, "active": 2}, "vless-in")
+	exhausted := testInboundContext("exhausted", "198.51.100.1")
+	active := testInboundContext("active", "198.51.100.2")
+	oldTCP, otherTCP := &testConn{}, &testConn{}
+	oldUDP := &testPacketConn{}
+	old := tracker.RoutedConnection(ctx, oldTCP, exhausted, nil, nil)
+	if _, err := old.Write([]byte("usage")); err != nil {
+		t.Fatal(err)
+	}
+	tracker.RoutedPacketConnection(ctx, oldUDP, exhausted, nil, nil)
+	other := tracker.RoutedConnection(ctx, otherTCP, active, nil, nil)
+	defer other.Close()
+
+	tracker.SetUserMap(map[string]int{"active": 2}, "vless-in")
+	if !oldTCP.closed || !oldUDP.closed || otherTCP.closed {
+		t.Fatalf("unexpected closure state: removed TCP=%t UDP=%t retained=%t", oldTCP.closed, oldUDP.closed, otherTCP.closed)
+	}
+	staleTCP, staleUDP := &testConn{}, &testPacketConn{}
+	tracker.RoutedConnection(ctx, staleTCP, exhausted, nil, nil)
+	tracker.RoutedPacketConnection(ctx, staleUDP, exhausted, nil, nil)
+	if !staleTCP.closed || !staleUDP.closed {
+		t.Fatal("revoked session routed new traffic")
+	}
+	traffic, _, count := tracker.GetUserTraffic()
+	if count != 1 || traffic[1] != [2]int64{0, 5} {
+		t.Fatalf("closure lost traffic or connection state: %v, %d", traffic, count)
 	}
 }

@@ -69,12 +69,13 @@ type LimitDispatcher struct {
 	inner     interface{}        // original DefaultDispatcher (Feature + Dispatcher)
 	innerDisp routing.Dispatcher // same object, typed as Dispatcher
 
-	// limitedUsers: users with device limit > 0, protected by mu.
-	// Needs deterministic IP ordering for kick decisions.
-	mu           sync.RWMutex
-	limitedIPs   map[string]map[string]int // email → sourceIP → refcount
-	deviceLimits map[string]int            // email → max devices
-	emailToUID   map[string]int            // email → panel user ID
+	// mu protects routing admission and the set of active links.
+	mu             sync.RWMutex
+	limitedIPs     map[string]map[string]int // email → sourceIP → refcount
+	deviceLimits   map[string]int            // email → max devices
+	emailToUID     map[string]int            // email → panel user ID
+	managedInbound string
+	activeLinks    map[string]map[*closeTrackingWriter]func()
 
 	// unlimitedIPs: users without device limit — sync.Map for lock-free access.
 	// Each entry is *ipCounter{ips sync.Map}.
@@ -116,8 +117,8 @@ func (d *LimitDispatcher) Dispatch(ctx context.Context, dest net.Destination) (*
 		return nil, err
 	}
 
-	if email != "" {
-		d.trackLink(link, email, sourceIP, isTCP)
+	if email != "" && !d.trackLink(ctx, link, email, sourceIP, isTCP) {
+		return nil, errors.New("user removed during routing")
 	}
 	return link, nil
 }
@@ -128,10 +129,14 @@ func (d *LimitDispatcher) DispatchLink(ctx context.Context, dest net.Destination
 		return err
 	}
 
-	if email != "" {
-		d.trackLink(link, email, sourceIP, isTCP)
+	if email != "" && !d.trackLink(ctx, link, email, sourceIP, isTCP) {
+		return errors.New("user removed during routing")
 	}
-	return d.innerDisp.DispatchLink(ctx, dest, link)
+	err = d.innerDisp.DispatchLink(ctx, dest, link)
+	if err != nil && email != "" {
+		common.Interrupt(link.Writer)
+	}
+	return err
 }
 
 // identifyAndCheck extracts user identity from the session context, enforces
@@ -143,6 +148,12 @@ func (d *LimitDispatcher) identifyAndCheck(ctx context.Context, dest net.Destina
 		return "", "", false, nil
 	}
 	email = si.User.Email
+	d.mu.RLock()
+	allowed := d.userAllowedLocked(si, email)
+	d.mu.RUnlock()
+	if !allowed {
+		return "", "", false, errors.New("user no longer authorized")
+	}
 	sourceIP = si.Source.Address.IP().String()
 	isTCP = dest.Network == net.Network_TCP
 
@@ -156,20 +167,59 @@ func (d *LimitDispatcher) identifyAndCheck(ctx context.Context, dest net.Destina
 // trackLink records connection lifecycle without mutating xray-core owned
 // transport primitives. This keeps mux/XUDP compatible while still allowing
 // the dispatcher to release device-limit state when the link closes.
-func (d *LimitDispatcher) trackLink(link *transport.Link, email, sourceIP string, isTCP bool) {
-	d.connCount.Add(1)
-
-	onClose := func() {
+func (d *LimitDispatcher) trackLink(ctx context.Context, link *transport.Link, email, sourceIP string, isTCP bool) bool {
+	inbound := session.InboundFromContext(ctx)
+	d.mu.Lock()
+	if !d.userAllowedLocked(inbound, email) {
+		d.mu.Unlock()
 		if isTCP {
 			d.delConn(email, sourceIP)
 		}
-		d.connCount.Add(-1)
+		common.Interrupt(link.Reader)
+		common.Interrupt(link.Writer)
+		return false
 	}
+	reader := link.Reader
+	var inboundConn net.Conn
+	if inbound != nil {
+		inboundConn = inbound.Conn
+	}
+	writer := &closeTrackingWriter{Writer: link.Writer}
+	writer.onClose = func() {
+		if isTCP {
+			d.delConn(email, sourceIP)
+		}
+		d.mu.Lock()
+		if links := d.activeLinks[email]; links[writer] != nil {
+			delete(links, writer)
+			d.connCount.Add(-1)
+			if len(links) == 0 {
+				delete(d.activeLinks, email)
+			}
+		}
+		d.mu.Unlock()
+	}
+	if d.activeLinks == nil {
+		d.activeLinks = make(map[string]map[*closeTrackingWriter]func())
+	}
+	if d.activeLinks[email] == nil {
+		d.activeLinks[email] = make(map[*closeTrackingWriter]func())
+	}
+	d.activeLinks[email][writer] = func() {
+		common.Interrupt(reader)
+		writer.Interrupt()
+		if inboundConn != nil {
+			_ = inboundConn.Close()
+		}
+	}
+	d.connCount.Add(1)
+	link.Writer = writer
+	d.mu.Unlock()
+	return true
+}
 
-	link.Writer = &closeTrackingWriter{
-		Writer:  link.Writer,
-		onClose: onClose,
-	}
+func (d *LimitDispatcher) userAllowedLocked(inbound *session.Inbound, email string) bool {
+	return inbound == nil || d.managedInbound == "" || inbound.Tag != d.managedInbound || d.emailToUID == nil || d.emailToUID[email] != 0
 }
 
 // ─── features.Feature (delegated) ───────────────────────────────────────────
@@ -194,15 +244,39 @@ func (d *LimitDispatcher) Close() error {
 
 func (d *LimitDispatcher) UpdateLimits(emailToUID map[string]int, deviceLimits, _ map[string]int) {
 	d.mu.Lock()
+	var revoked []func()
+	for email, links := range d.activeLinks {
+		if d.emailToUID[email] != 0 && emailToUID[email] == 0 {
+			for _, closeLink := range links {
+				revoked = append(revoked, closeLink)
+			}
+		}
+	}
 	d.emailToUID = emailToUID
 	d.deviceLimits = deviceLimits
 	d.mu.Unlock()
+	for _, closeLink := range revoked {
+		closeLink()
+	}
+}
 
+func (d *LimitDispatcher) closeUser(email string) {
+	d.mu.RLock()
+	links := make([]func(), 0, len(d.activeLinks[email]))
+	for _, closeLink := range d.activeLinks[email] {
+		links = append(links, closeLink)
+	}
+	d.mu.RUnlock()
+	for _, closeLink := range links {
+		closeLink()
+	}
 }
 
 func (d *LimitDispatcher) ResetConns() {
 	d.mu.Lock()
 	d.limitedIPs = make(map[string]map[string]int)
+	d.activeLinks = nil
+	d.connCount.Store(0)
 	d.mu.Unlock()
 
 	// Clear unlimited IPs
@@ -211,7 +285,6 @@ func (d *LimitDispatcher) ResetConns() {
 		return true
 	})
 
-	d.connCount.Store(0)
 }
 
 // GetConnectionState returns dispatcher-tracked alive IPs and connection count.

@@ -1,12 +1,18 @@
 package xray
 
 import (
+	"context"
+	stdnet "net"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/cedar2025/xboard-node/internal/model"
 	"github.com/xtls/xray-core/common/buf"
+	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/protocol"
+	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/transport"
 )
 
@@ -222,7 +228,7 @@ func TestLimitDispatcher_TrackLinkPreservesReader(t *testing.T) {
 	origWriter := &closeTrackingWriter{Writer: buf.Discard, onClose: func() {}}
 	link := &transport.Link{Reader: origReader, Writer: origWriter}
 
-	ld.trackLink(link, email, "1.1.1.1", true)
+	ld.trackLink(context.Background(), link, email, "1.1.1.1", true)
 
 	if link.Reader != origReader {
 		t.Fatal("trackLink must not replace link.Reader")
@@ -241,7 +247,7 @@ func TestLimitDispatcher_CloseTrackingWriterReleasesConn(t *testing.T) {
 	}
 
 	link := &transport.Link{Reader: nopReader{}, Writer: buf.Discard}
-	ld.trackLink(link, email, "1.1.1.1", true)
+	ld.trackLink(context.Background(), link, email, "1.1.1.1", true)
 
 	if got := ld.connCount.Load(); got != 1 {
 		t.Fatalf("expected connCount=1 after tracking, got %d", got)
@@ -258,5 +264,50 @@ func TestLimitDispatcher_CloseTrackingWriterReleasesConn(t *testing.T) {
 	}
 	if ld.checkDeviceLimit(email, "2.2.2.2", true) {
 		t.Fatal("device slot should be released after writer close")
+	}
+}
+
+type interruptibleReader struct {
+	nopReader
+	interrupted bool
+}
+
+func (r *interruptibleReader) Interrupt() { r.interrupted = true }
+
+func TestLimitDispatcherRevokesOnlyRemovedUserLinks(t *testing.T) {
+	ld := newTestDispatcher()
+	ld.managedInbound = "vless-in"
+	exhausted, active := userEmail(1), userEmail(2)
+	ld.UpdateLimits(map[string]int{exhausted: 1, active: 2}, nil, nil)
+	oldRead, udpRead, activeRead := &interruptibleReader{}, &interruptibleReader{}, &interruptibleReader{}
+	inbound, peer := stdnet.Pipe()
+	defer peer.Close()
+	defer inbound.Close()
+	inboundContext := func(email string) context.Context {
+		return session.ContextWithInbound(context.Background(), &session.Inbound{
+			Tag: "vless-in", User: &protocol.MemoryUser{Email: email}, Conn: inbound,
+		})
+	}
+	oldCtx := inboundContext(exhausted)
+	activeCtx := session.ContextWithInbound(context.Background(), &session.Inbound{
+		Tag: "vless-in", User: &protocol.MemoryUser{Email: active},
+	})
+	udpCtx := session.ContextWithInbound(context.Background(), &session.Inbound{
+		Tag: "vless-in", User: &protocol.MemoryUser{Email: exhausted},
+	})
+	ld.trackLink(oldCtx, &transport.Link{Reader: oldRead, Writer: buf.Discard}, exhausted, "198.51.100.1", true)
+	ld.trackLink(udpCtx, &transport.Link{Reader: udpRead, Writer: buf.Discard}, exhausted, "198.51.100.1", false)
+	ld.trackLink(activeCtx, &transport.Link{Reader: activeRead, Writer: buf.Discard}, active, "198.51.100.2", false)
+
+	ld.UpdateLimits(map[string]int{active: 2}, nil, nil)
+	if !oldRead.interrupted || !udpRead.interrupted || activeRead.interrupted || ld.connCount.Load() != 1 {
+		t.Fatal("expected TCP and UDP links of only the revoked user to be interrupted")
+	}
+	_ = peer.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
+	if _, err := peer.Write([]byte("payload")); err == nil {
+		t.Fatal("inbound connection remained open")
+	}
+	if _, _, _, err := ld.identifyAndCheck(oldCtx, net.Destination{}); err == nil {
+		t.Fatal("already authenticated session could still dispatch after revocation")
 	}
 }

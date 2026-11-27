@@ -11,6 +11,7 @@ import (
 	"github.com/cedar2025/xboard-node/internal/kernel"
 	"github.com/cedar2025/xboard-node/internal/limiter"
 	"github.com/cedar2025/xboard-node/internal/model"
+	"github.com/cedar2025/xboard-node/internal/tracker"
 	"golang.org/x/time/rate"
 )
 
@@ -103,10 +104,28 @@ func newTestService(k *fakeKernel) *Service {
 		limiter:      sharedLimiter,
 		speedTracker: limiter.NewSpeedTracker(sharedLimiter),
 		cert:         cert.NewManager(config.CertConfig{}),
+		tracker:      tracker.New(),
 	}
 	k.SetSpeedLimitFunc(s.speedTracker.GetLimiter)
 	k.SetDeviceLimitFunc(s.limiter.GetDeviceLimitByUUID)
 	return s
+}
+
+func TestRemovingLastUserRevokesBeforeStoppingKernel(t *testing.T) {
+	k := &fakeKernel{running: true}
+	s := newTestService(k)
+	s.lastConfig = &model.NodeSpec{Protocol: "vless"}
+	user := model.UserSpec{ID: 1, UUID: "exhausted"}
+	s.updateUserState([]model.UserSpec{user})
+	k.onUpdateUsers = func(users []model.UserSpec) {
+		if !k.running || len(users) != 0 {
+			t.Fatal("last user must be revoked while the kernel is still running")
+		}
+	}
+	s.applyUserDelta(context.Background(), "remove", []model.UserSpec{{ID: user.ID}})
+	if k.running || k.updateCalls != 1 {
+		t.Fatal("the kernel must stop after revoking the last user")
+	}
 }
 
 func TestApplyUserUpdatePreparesLimiterBeforeKernelUpdate(t *testing.T) {

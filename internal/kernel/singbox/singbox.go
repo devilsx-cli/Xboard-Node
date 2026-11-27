@@ -159,7 +159,7 @@ func (s *SingBox) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec
 	if s.connTracker == nil {
 		s.connTracker = NewConnTracker(0)
 	}
-	s.connTracker.SetUserMap(buildUserMap(users))
+	s.connTracker.SetUserMap(buildUserMap(users), nodeConfig.Protocol+"-in")
 	if s.speedLimitFunc != nil {
 		s.connTracker.SetSpeedLimitFunc(s.speedLimitFunc)
 	}
@@ -451,7 +451,7 @@ func (s *SingBox) UpdateUsers(users []model.UserSpec) (added, removed int, err e
 	if added == 0 && removed == 0 {
 		// Only limits may have changed — update tracker map.
 		if s.connTracker != nil {
-			s.connTracker.SetUserMap(buildUserMap(users))
+			s.connTracker.SetUserMap(buildUserMap(users), s.nodeConfig.Protocol+"-in")
 		}
 		s.users = users
 		return 0, 0, nil
@@ -551,7 +551,7 @@ func (s *SingBox) reloadInboundsLocked(users []model.UserSpec) error {
 	}
 
 	if s.connTracker != nil {
-		s.connTracker.SetUserMap(buildUserMap(users))
+		s.connTracker.SetUserMap(buildUserMap(users), s.nodeConfig.Protocol+"-in")
 	}
 
 	nlog.Core().Debug("sing-box users hot-swapped", "users", len(users))

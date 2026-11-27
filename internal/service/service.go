@@ -724,6 +724,14 @@ func (s *Service) applyUserUpdate(ctx context.Context, users []model.UserSpec, n
 
 	prevUsers, prevHash := s.prepareUserState(users)
 	if len(users) == 0 {
+		if s.kernel.IsRunning() {
+			if _, _, err := s.kernel.UpdateUsers(users); err != nil {
+				for _, user := range prevUsers {
+					_ = s.kernel.CloseUserConnections(ctx, user.UUID)
+				}
+			}
+			s.trackAndEnforce(ctx)
+		}
 		s.kernel.Stop()
 		s.appliedState.Users = nil
 		return

@@ -54,19 +54,20 @@ const (
 type Xray struct {
 	cfg config.KernelConfig
 
-	// mu protects instance, limitDispatcher, users, protocol, inboundTag,
-	// lastKernelHash, and cumTraffic. Never held during slow I/O.
-	mu              sync.Mutex
-	instance        *xrayCore.Instance
-	limitDispatcher *LimitDispatcher
-	users           []model.UserSpec
-	nodeConfig      *model.NodeSpec
-	tls             kernel.TLSCert
-	protocol        string
-	inboundTag      string
-	lastKernelHash  string
-	cumTraffic      map[int][2]int64
-	speedLimitFunc  func(string) *rate.Limiter
+	// mu protects the active and draining dispatchers and kernel state.
+	// Never held during slow I/O.
+	mu                  sync.Mutex
+	instance            *xrayCore.Instance
+	limitDispatcher     *LimitDispatcher
+	retiringDispatchers map[*LimitDispatcher]struct{}
+	users               []model.UserSpec
+	nodeConfig          *model.NodeSpec
+	tls                 kernel.TLSCert
+	protocol            string
+	inboundTag          string
+	lastKernelHash      string
+	cumTraffic          map[int][2]int64
+	speedLimitFunc      func(string) *rate.Limiter
 
 	// running is set after a successful Start and cleared before shutdown.
 	// Atomic so IsRunning / GetConnections never block.
@@ -89,7 +90,7 @@ func (x *Xray) Capabilities() kernel.Capabilities {
 		BuiltInTrafficStats:  true,
 		AliveIPTracking:      true,
 		ForceCloseConnection: false,
-		ForceCloseUser:       false,
+		ForceCloseUser:       true,
 	}
 }
 
@@ -135,6 +136,11 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ker
 	if err != nil {
 		return fmt.Errorf("create xray: %w", err)
 	}
+	if ld != nil {
+		ld.mu.Lock()
+		ld.managedInbound = nodeConfig.Protocol + "-in"
+		ld.mu.Unlock()
+	}
 
 	// ── Phase 3: Start new (no lock, potentially slow) ──────────────────
 	if err := startWithTimeout(inst, startTimeout); err != nil {
@@ -146,6 +152,12 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ker
 	x.mu.Lock()
 	old := x.instance
 	oldLD := x.limitDispatcher
+	if oldLD != nil {
+		if x.retiringDispatchers == nil {
+			x.retiringDispatchers = make(map[*LimitDispatcher]struct{})
+		}
+		x.retiringDispatchers[oldLD] = struct{}{}
+	}
 	x.instance = inst
 	x.limitDispatcher = ld
 	x.users = users
@@ -159,7 +171,7 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ker
 	x.mu.Unlock()
 
 	// ── Phase 5: Recycle old (background, non-blocking) ─────────────────
-	closeOld(old, oldLD)
+	x.closeOld(old, oldLD)
 
 	x.updateDispatcherLimits(users)
 	x.updateBandwidthLimits(users)
@@ -176,9 +188,6 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ker
 // instance restart for most transport/TLS settings, it triggers a full restart
 // if any kernel-affecting fields (hash mismatch) have changed.
 func (x *Xray) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
-	x.updateDispatcherLimits(users)
-	x.updateBandwidthLimits(users)
-
 	newHash := kernel.ComputeHash(nodeConfig, users)
 
 	x.mu.Lock()
@@ -186,6 +195,8 @@ func (x *Xray) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ke
 	if same {
 		x.users = users
 		x.mu.Unlock()
+		x.updateDispatcherLimits(users)
+		x.updateBandwidthLimits(users)
 		nlog.Core().Debug("xray: limits updated, kernel configuration unchanged")
 		return nil
 	}
@@ -209,7 +220,7 @@ func (x *Xray) Stop() {
 	if ld != nil {
 		drainConns(ld, drainTimeout)
 	}
-	closeOld(inst, ld)
+	x.closeOld(inst, ld)
 }
 
 func (x *Xray) IsRunning() bool { return x.running.Load() }
@@ -249,8 +260,19 @@ func (x *Xray) CloseConnection(_ context.Context, _ string) error {
 	return nil
 }
 
-func (x *Xray) CloseUserConnections(_ context.Context, _ string) error {
-	// No-op: handled by RemoveUsers at the xray core level.
+func (x *Xray) CloseUserConnections(_ context.Context, uuid string) error {
+	x.mu.Lock()
+	var id int
+	for _, user := range x.users {
+		if user.UUID == uuid {
+			id = user.ID
+			break
+		}
+	}
+	x.mu.Unlock()
+	if id != 0 {
+		x.closeDispatcherUser(id)
+	}
 	return nil
 }
 
@@ -387,6 +409,7 @@ func (x *Xray) RemoveUsers(users []model.UserSpec) (int, error) {
 
 	if len(kept) == 0 {
 		x.mu.Unlock()
+		x.updateDispatcherLimits(nil)
 		x.Stop()
 		return removed, nil
 	}
@@ -479,6 +502,7 @@ func (x *Xray) UpdateUsers(users []model.UserSpec) (added, removed int, err erro
 		if err := um.RemoveUser(ctx, email); err != nil {
 			return 0, 0, fmt.Errorf("remove xray user %d: %w", u.ID, err)
 		}
+		x.closeDispatcherUser(u.ID)
 	}
 	for _, account := range accounts {
 		if err := um.AddUser(ctx, account); err != nil {
@@ -674,7 +698,7 @@ func startWithTimeout(inst *xrayCore.Instance, timeout time.Duration) error {
 // closeOld shuts down a previously running instance and its dispatcher.
 // Recycling happens in a background goroutine to prevent the main thread
 // from blocking on slow connection draining, enabling "hitless" reload.
-func closeOld(inst *xrayCore.Instance, ld *LimitDispatcher) {
+func (x *Xray) closeOld(inst *xrayCore.Instance, ld *LimitDispatcher) {
 	if inst == nil {
 		return
 	}
@@ -689,6 +713,9 @@ func closeOld(inst *xrayCore.Instance, ld *LimitDispatcher) {
 		inst.Close()
 		if ld != nil {
 			ld.ResetConns()
+			x.mu.Lock()
+			delete(x.retiringDispatchers, ld)
+			x.mu.Unlock()
 		}
 		nlog.Core().Debug("xray: old instance recycled")
 	}()
@@ -783,10 +810,8 @@ func (x *Xray) updateBandwidthLimits(users []model.UserSpec) {
 // device-limit admission metadata only. Speed limits are enforced by the
 // patched xray-core bandwidth feature.
 func (x *Xray) updateDispatcherLimits(users []model.UserSpec) {
-	x.mu.Lock()
-	ld := x.limitDispatcher
-	x.mu.Unlock()
-	if ld == nil {
+	dispatchers := x.activeDispatchers()
+	if len(dispatchers) == 0 {
 		return
 	}
 
@@ -803,7 +828,29 @@ func (x *Xray) updateDispatcherLimits(users []model.UserSpec) {
 		}
 	}
 
-	ld.UpdateLimits(emailToUID, deviceLimits, nil)
+	for _, ld := range dispatchers {
+		ld.UpdateLimits(emailToUID, deviceLimits, nil)
+	}
+}
+
+func (x *Xray) closeDispatcherUser(userID int) {
+	email := userEmail(userID)
+	for _, dispatcher := range x.activeDispatchers() {
+		dispatcher.closeUser(email)
+	}
+}
+
+func (x *Xray) activeDispatchers() []*LimitDispatcher {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	dispatchers := make([]*LimitDispatcher, 0, len(x.retiringDispatchers)+1)
+	if x.limitDispatcher != nil {
+		dispatchers = append(dispatchers, x.limitDispatcher)
+	}
+	for dispatcher := range x.retiringDispatchers {
+		dispatchers = append(dispatchers, dispatcher)
+	}
+	return dispatchers
 }
 
 // xrayCreationMu serialises xrayCore.New() + globalLimitDispatcher capture

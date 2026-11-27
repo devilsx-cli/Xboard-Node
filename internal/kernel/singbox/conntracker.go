@@ -109,23 +109,20 @@ func (u *userStats) aliveIPList() map[string]bool {
 // ConnTracker provides per-user traffic counting, alive IP tracking, device
 // limit gate-keeping, and per-user speed limiting for the sing-box kernel.
 //
-// Architecture: instead of maintaining a per-connection map (O(connections)),
-// it maintains per-user atomic counters and IP refcount sets (O(users)).
-// This means:
-//   - GetUserTraffic is O(users), not O(connections)
-//   - No Snapshot/pending buffer needed
-//   - No per-connection map lock contention
-//   - Bytes are counted directly into per-user atomics via CountFunc callbacks
+// Traffic collection only reads per-user counters. Connections are indexed
+// separately, so revoking a user only visits that user's active sessions.
 //
 // The per-connection wrapper (trackedConn) is still needed for:
 //   - Hooking into sing's ReadCounter/WriteCounter for zero-copy byte counting
 //   - Close callback to decrement IP refcounts
 //   - Per-connection rate limit token accumulation (amortized WaitN)
 type ConnTracker struct {
-	usersMu sync.RWMutex
-	users   map[int]*userStats  // userID → stats
-	uuidMap map[string]int      // UUID → userID (for lookup in RoutedConnection)
-	connMap map[string]net.Conn // connID → conn (only for force-close support)
+	usersMu           sync.RWMutex
+	users             map[int]*userStats
+	uuidMap           map[string]int
+	managedInbound    string
+	connMap           map[string]connectionRef
+	connectionsByUUID map[string]map[string]struct{}
 
 	idCounter atomic.Int64
 
@@ -141,13 +138,19 @@ type ConnTracker struct {
 	globalLastUpdate time.Time
 }
 
+type connectionRef struct {
+	uuid   string
+	closer io.Closer
+}
+
 // NewConnTracker creates a tracker.
 func NewConnTracker(_ int) *ConnTracker {
 	return &ConnTracker{
-		users:         make(map[int]*userStats),
-		uuidMap:       make(map[string]int),
-		connMap:       make(map[string]net.Conn),
-		globalDevices: make(map[int]map[string]bool),
+		users:             make(map[int]*userStats),
+		uuidMap:           make(map[string]int),
+		connMap:           make(map[string]connectionRef),
+		connectionsByUUID: make(map[string]map[string]struct{}),
+		globalDevices:     make(map[int]map[string]bool),
 	}
 }
 
@@ -162,17 +165,27 @@ func (t *ConnTracker) SetDeviceLimitFunc(fn func(uuid string) (int, bool)) {
 }
 
 // SetUserMap replaces the UUID→userID mapping and ensures per-user stats
-// structs exist for all users. Old users that are no longer present keep
-// their stats until their connections drain.
-func (t *ConnTracker) SetUserMap(m map[string]int) {
+// structs exist for all users. A removed credential cannot register new
+// sessions on the managed inbound. Its final traffic remains reportable.
+func (t *ConnTracker) SetUserMap(m map[string]int, managedInbound string) {
 	t.usersMu.Lock()
+	var revoked []io.Closer
+	for uuid, uid := range t.uuidMap {
+		if m[uuid] != uid {
+			revoked = t.appendUserConnectionsLocked(revoked, uuid)
+		}
+	}
 	t.uuidMap = m
+	t.managedInbound = managedInbound
 	for _, uid := range m {
 		if _, ok := t.users[uid]; !ok {
 			t.users[uid] = &userStats{ips: make(map[string]int)}
 		}
 	}
 	t.usersMu.Unlock()
+	for _, conn := range revoked {
+		_ = conn.Close()
+	}
 }
 
 // UpdateGlobalDevices syncs global device state from panel.
@@ -229,24 +242,14 @@ func (t *ConnTracker) RoutedConnection(
 		}
 	}
 
-	// Register connection
-	if us != nil {
-		us.addConn(sourceIP)
-	}
-
 	connID := t.nextID()
-
-	// Store conn reference for force-close support
-	t.usersMu.Lock()
-	t.connMap[connID] = conn
-	t.usersMu.Unlock()
 
 	var lim *rate.Limiter
 	if slf := t.speedLimitFunc.Load(); slf != nil {
 		lim = (*slf)(uuid)
 	}
 
-	return &trackedConn{
+	tracked := &trackedConn{
 		Conn:     conn,
 		tracker:  t,
 		us:       us,
@@ -256,12 +259,14 @@ func (t *ConnTracker) RoutedConnection(
 		limiter:  lim,
 		ctx:      ctx,
 	}
+	if !t.registerConnection(metadata, uid, us, connID, tracked) {
+		_ = conn.Close()
+		return conn
+	}
+	return tracked
 }
 
-// RoutedPacketConnection wraps UDP with per-user counting (UDP not in connMap).
-// Note: UDP connections are NOT stored in connMap because connMap is typed as
-// map[string]net.Conn, but PacketConn is a different interface. Force-close
-// for UDP connections is handled directly via trackedPacketConn.Close().
+// RoutedPacketConnection tracks UDP traffic and registers its session for revocation.
 func (t *ConnTracker) RoutedPacketConnection(
 	ctx context.Context, conn N.PacketConn,
 	metadata adapter.InboundContext,
@@ -287,10 +292,6 @@ func (t *ConnTracker) RoutedPacketConnection(
 		}
 	}
 
-	if us != nil {
-		us.addConn(sourceIP)
-	}
-
 	connID := t.nextID()
 
 	var lim *rate.Limiter
@@ -298,7 +299,7 @@ func (t *ConnTracker) RoutedPacketConnection(
 		lim = (*slf)(uuid)
 	}
 
-	return &trackedPacketConn{
+	tracked := &trackedPacketConn{
 		PacketConn: conn,
 		tracker:    t,
 		us:         us,
@@ -308,6 +309,31 @@ func (t *ConnTracker) RoutedPacketConnection(
 		limiter:    lim,
 		ctx:        ctx,
 	}
+	if !t.registerConnection(metadata, uid, us, connID, tracked) {
+		_ = conn.Close()
+		return conn
+	}
+	return tracked
+}
+
+func (t *ConnTracker) registerConnection(metadata adapter.InboundContext, uid int, stats *userStats, id string, conn io.Closer) bool {
+	t.usersMu.Lock()
+	defer t.usersMu.Unlock()
+	uuid := metadata.User
+	if uid != t.uuidMap[uuid] || (uid == 0 && uuid != "" && t.managedInbound != "" && metadata.Inbound == t.managedInbound) {
+		return false
+	}
+	if stats != nil {
+		stats.addConn(metadata.Source.Addr.String())
+		ids := t.connectionsByUUID[uuid]
+		if ids == nil {
+			ids = make(map[string]struct{})
+			t.connectionsByUUID[uuid] = ids
+		}
+		ids[id] = struct{}{}
+	}
+	t.connMap[id] = connectionRef{uuid: uuid, closer: conn}
+	return true
 }
 
 // checkDeviceGate rejects connections exceeding device limit.
@@ -443,23 +469,31 @@ func (t *ConnTracker) GetUserTraffic() (traffic map[int][2]int64, aliveIPs map[i
 // CloseByID force-closes a connection by its ID.
 func (t *ConnTracker) CloseByID(id string) bool {
 	t.usersMu.RLock()
-	conn, ok := t.connMap[id]
+	ref, ok := t.connMap[id]
 	t.usersMu.RUnlock()
 	if !ok {
 		return false
 	}
-	if conn != nil {
-		conn.Close()
-	}
+	_ = ref.closer.Close()
 	return true
 }
 
 // CloseByUUID force-closes ALL connections for a given user UUID.
 func (t *ConnTracker) CloseByUUID(uuid string) int {
-	// This is a no-op for now — sing-box doesn't expose per-user connection
-	// kill easily. The kernel's RemoveUsers removes the inbound user which
-	// prevents new connections, and existing connections will fail on next I/O.
-	return 0
+	t.usersMu.RLock()
+	connections := t.appendUserConnectionsLocked(nil, uuid)
+	t.usersMu.RUnlock()
+	for _, conn := range connections {
+		_ = conn.Close()
+	}
+	return len(connections)
+}
+
+func (t *ConnTracker) appendUserConnectionsLocked(conns []io.Closer, uuid string) []io.Closer {
+	for id := range t.connectionsByUUID[uuid] {
+		conns = append(conns, t.connMap[id].closer)
+	}
+	return conns
 }
 
 // ActiveCount returns the total number of active connections.
@@ -478,6 +512,13 @@ func (t *ConnTracker) ActiveCount() int {
 // removeConnRef removes the connection reference from connMap on close.
 func (t *ConnTracker) removeConnRef(connID string) {
 	t.usersMu.Lock()
+	if ref, ok := t.connMap[connID]; ok {
+		ids := t.connectionsByUUID[ref.uuid]
+		delete(ids, connID)
+		if len(ids) == 0 {
+			delete(t.connectionsByUUID, ref.uuid)
+		}
+	}
 	delete(t.connMap, connID)
 	t.usersMu.Unlock()
 }
@@ -632,12 +673,13 @@ func (c *trackedConn) Write(b []byte) (int, error) {
 }
 
 func (c *trackedConn) Close() error {
-	if c.closed.CompareAndSwap(false, true) {
-		if c.us != nil {
-			c.us.removeConn(c.sourceIP)
-		}
-		c.tracker.removeConnRef(c.connID)
+	if !c.closed.CompareAndSwap(false, true) {
+		return nil
 	}
+	if c.us != nil {
+		c.us.removeConn(c.sourceIP)
+	}
+	c.tracker.removeConnRef(c.connID)
 	return c.Conn.Close()
 }
 
@@ -755,12 +797,13 @@ func (c *trackedPacketConn) WritePacket(buffer *buf.Buffer, dest singM.Socksaddr
 }
 
 func (c *trackedPacketConn) Close() error {
-	if c.closed.CompareAndSwap(false, true) {
-		if c.us != nil {
-			c.us.removeConn(c.sourceIP)
-		}
-		c.tracker.removeConnRef(c.connID)
+	if !c.closed.CompareAndSwap(false, true) {
+		return nil
 	}
+	if c.us != nil {
+		c.us.removeConn(c.sourceIP)
+	}
+	c.tracker.removeConnRef(c.connID)
 	return c.PacketConn.Close()
 }
 
