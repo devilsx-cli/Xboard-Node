@@ -4,7 +4,9 @@ import (
 	"encoding/base64"
 	"encoding/pem"
 	"fmt"
+	"net"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/cedar2025/xboard-node/internal/config"
@@ -79,6 +81,9 @@ func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.Use
 
 	// Merge panel routes and static config routes
 	cfg["routing"] = buildRouting(nc.Routes, nc.CustomRouteRules, mergeRouteList(nc.CustomRoutes, kcfg.CustomRoute))
+	if servers := panelDNSServers(nc.Routes); len(servers) > 0 {
+		cfg["dns"] = M{"servers": append(servers, "localhost")}
+	}
 
 	mergeCustomXray(cfg, kcfg)
 	return cfg
@@ -316,6 +321,12 @@ var ss2022Methods = map[string]ss2022Config{
 	"2022-blake3-chacha20-poly1305": {"2022-blake3-chacha20-poly1305", 32},
 }
 
+func ss2022UserKey(uuid string, size int) string {
+	key := make([]byte, size)
+	copy(key, uuid)
+	return base64.StdEncoding.EncodeToString(key)
+}
+
 func buildShadowsocks(base M, nc *model.NodeSpec, users []model.UserSpec) M {
 	ss2022, isSS2022 := ss2022Methods[nc.Cipher]
 
@@ -324,15 +335,10 @@ func buildShadowsocks(base M, nc *model.NodeSpec, users []model.UserSpec) M {
 	if isSS2022 {
 		// SS2022: server key at top level, per-user key must be Base64 of fixed-length raw bytes.
 		// Only blake3-aes-* supports multi-user in Xray; chacha20 variant is single-user only.
-		rawBuf := make([]byte, ss2022.size)
 		for i := range users {
 			u := &users[i]
-			for j := range rawBuf {
-				rawBuf[j] = 0
-			}
-			copy(rawBuf, u.UUID)
 			clients = append(clients, M{
-				"password": base64.StdEncoding.EncodeToString(rawBuf),
+				"password": ss2022UserKey(u.UUID, ss2022.size),
 				"email":    userEmail(u.ID),
 			})
 		}
@@ -631,14 +637,18 @@ func buildRealitySettings(nc *model.NodeSpec) M {
 		}
 	}
 
-	if dest, ok := nc.TLSSettings["dest"]; ok {
+	if dest := nc.TLSSettings["dest"]; dest != nil && fmt.Sprint(dest) != "" {
 		destStr := fmt.Sprintf("%v", dest)
 		reality["dest"] = destStr
 	}
-	if sn, ok := nc.TLSSettings["server_name"]; ok {
+	if sn := nc.TLSSettings["server_name"]; sn != nil && fmt.Sprint(sn) != "" {
 		reality["serverNames"] = []string{fmt.Sprintf("%v", sn)}
 		if _, exists := reality["dest"]; !exists {
-			reality["dest"] = fmt.Sprintf("%v:443", sn)
+			port, err := strconv.Atoi(fmt.Sprint(nc.TLSSettings["server_port"]))
+			if err != nil || port < 1 || port > 65535 {
+				port = 443
+			}
+			reality["dest"] = net.JoinHostPort(strings.Trim(fmt.Sprint(sn), "[]"), strconv.Itoa(port))
 		}
 	}
 
@@ -690,7 +700,7 @@ func buildRouting(rules []model.RouteRule, customRouteRules []model.CustomRouteR
 }
 
 func compilePanelRouteRule(rule model.RouteRule) []M {
-	if len(rule.Match) == 0 {
+	if len(rule.Match) == 0 || rule.Action == "dns" {
 		return nil
 	}
 	match := model.RouteMatch{}
@@ -707,6 +717,10 @@ func compilePanelRouteRule(rule model.RouteRule) []M {
 			match.Domains = append(match.Domains, item)
 			continue
 		}
+		if ip := net.ParseIP(item); ip != nil {
+			match.IPCIDRs = append(match.IPCIDRs, item)
+			continue
+		}
 		match.DomainSuffixes = append(match.DomainSuffixes, strings.TrimPrefix(item, "*."))
 	}
 	action := model.RouteAction{Type: "block"}
@@ -718,6 +732,34 @@ func compilePanelRouteRule(rule model.RouteRule) []M {
 		action.Target = rule.ActionValue
 	}
 	return compileCustomRouteRule(model.CustomRouteRule{Match: match, Action: action})
+}
+
+func panelDNSServers(routes []model.RouteRule) []any {
+	var servers []any
+	for _, route := range routes {
+		if route.Action != "dns" {
+			continue
+		}
+		var domains []string
+		for _, item := range route.Match {
+			item = strings.TrimSpace(item)
+			if item == "" || net.ParseIP(item) != nil || strings.Contains(item, "/") || strings.HasPrefix(item, "geoip:") {
+				continue
+			}
+			if !strings.Contains(item, ":") {
+				item = "domain:" + strings.TrimPrefix(item, "*.")
+			}
+			domains = append(domains, item)
+		}
+		if len(domains) > 0 {
+			address := strings.TrimSpace(route.ActionValue)
+			if address == "" {
+				address = "localhost"
+			}
+			servers = append(servers, M{"address": address, "domains": domains})
+		}
+	}
+	return servers
 }
 
 func compileCustomRouteRule(rule model.CustomRouteRule) []M {

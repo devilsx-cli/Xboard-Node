@@ -110,7 +110,7 @@ type WSClient struct {
 
 	// writeCh allows sending messages from outside the connect loop.
 	// It is set in connect() and cleared on disconnect.
-	writeCh chan wsMessage
+	writeCh atomic.Pointer[chan wsMessage]
 }
 
 // NewWSClient creates a new WebSocket client.
@@ -210,25 +210,33 @@ func (w *WSClient) connect(ctx context.Context) error {
 	}
 	u.RawQuery = q.Encode()
 
-	nlog.Core().Debug("ws connecting", "url", u.String())
+	nlog.Core().Debug("ws connecting", "host", u.Host, "path", u.Path)
 
 	dialer := websocket.Dialer{
 		HandshakeTimeout: w.cfg.HandshakeTimeout,
 	}
-	conn, _, err := dialer.DialContext(ctx, u.String(), nil)
+	conn, response, err := dialer.DialContext(ctx, u.String(), nil)
 	if err != nil {
+		if response != nil {
+			response.Body.Close()
+			return fmt.Errorf("dial: HTTP %d: %w", response.StatusCode, err)
+		}
 		return fmt.Errorf("dial: %w", err)
 	}
 	defer conn.Close()
+	stopCancel := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stopCancel()
 
 	conn.SetReadLimit(10 << 20) // 10MB max message size
 
 	// Read first message — expect auth.success or error
 	var firstMsg wsMessage
+	conn.SetReadDeadline(time.Now().Add(w.cfg.HandshakeTimeout))
 	if err := conn.ReadJSON(&firstMsg); err != nil {
 		return fmt.Errorf("read auth response: %w", err)
 	}
-	nlog.Core().Debug("ws recv", "event", firstMsg.Event, "data", string(firstMsg.Data))
+	conn.SetReadDeadline(time.Time{})
+	nlog.Core().Debug("ws recv", "event", firstMsg.Event)
 
 	if firstMsg.Event == "error" {
 		var errData struct {
@@ -240,26 +248,20 @@ func (w *WSClient) connect(ctx context.Context) error {
 		return fmt.Errorf("auth failed: %s", errData.Message)
 	}
 
+	writeCh := make(chan wsMessage, 16)
+	w.writeCh.Store(&writeCh)
+	defer w.writeCh.Store(nil)
+	w.connected.Store(true)
+	w.notifyStatus(true)
 	if firstMsg.Event != "auth.success" {
 		// It might be a data event already (server pushed sync before auth.success)
-		// Process it and continue
-		w.connected.Store(true)
-		w.notifyStatus(true)
 		w.handleMessage(firstMsg)
-	} else {
-		w.connected.Store(true)
-		w.notifyStatus(true)
 	}
 
 	// Ping interval: send pong responses to server pings.
 	// We also use this timer to trigger periodic status pushes.
 	reportTicker := time.NewTicker(w.cfg.StatusInterval)
 	defer reportTicker.Stop()
-
-	// writeCh decouples data collection from network I/O.
-	writeCh := make(chan wsMessage, 16)
-	w.writeCh = writeCh
-	defer func() { w.writeCh = nil }()
 
 	errCh := make(chan error, 1)
 	done := make(chan struct{})
@@ -274,7 +276,7 @@ func (w *WSClient) connect(ctx context.Context) error {
 				}
 				return
 			}
-			nlog.Core().Debug("ws recv", "event", msg.Event, "data", string(msg.Data))
+			nlog.Core().Debug("ws recv", "event", msg.Event)
 			w.handleMessage(msg)
 			if msg.Event == "ping" {
 				select {
@@ -292,6 +294,7 @@ func (w *WSClient) connect(ctx context.Context) error {
 			conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 			conn.WriteMessage(websocket.CloseMessage,
 				websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
+			conn.Close()
 			<-done
 			return nil
 
@@ -316,7 +319,7 @@ func (w *WSClient) connect(ctx context.Context) error {
 
 		case msg := <-writeCh:
 			// Perform the actual network write asynchronously in this loop.
-			nlog.Core().Debug("ws send", "event", msg.Event, "data", string(msg.Data))
+			nlog.Core().Debug("ws send", "event", msg.Event)
 			conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 			if err := conn.WriteJSON(msg); err != nil {
 				return fmt.Errorf("write: %w", err)
@@ -393,8 +396,8 @@ func (w *WSClient) handleDataEvent(msg wsMessage) {
 			nlog.Core().Warn("ws: cannot decode users payload", "error", err)
 			return
 		}
-		if len(p.Users) == 0 {
-			nlog.Core().Warn("ws: users payload empty")
+		if p.Users == nil {
+			nlog.Core().Warn("ws: users payload missing")
 			return
 		}
 		event.Users = p.Users
@@ -471,11 +474,7 @@ func (w *WSClient) SendDeviceReportForNode(nodeID int, devices map[int][]string)
 		Timestamp: time.Now().Unix(),
 	}
 
-	select {
-	case w.writeCh <- msg:
-	default:
-		nlog.Core().Warn("ws write channel full, skipping device report")
-	}
+	w.enqueue(msg)
 }
 
 // SendNodeStatus sends a node.status event with the given node_id (machine mode).
@@ -492,11 +491,7 @@ func (w *WSClient) SendNodeStatus(nodeID int, stats map[string]interface{}) {
 		Data:      data,
 		Timestamp: time.Now().Unix(),
 	}
-	select {
-	case w.writeCh <- msg:
-	default:
-		nlog.Core().Warn("ws write channel full, skipping node status")
-	}
+	w.enqueue(msg)
 }
 
 // SendRaw sends a raw message to the panel via WebSocket.
@@ -511,9 +506,17 @@ func (w *WSClient) SendRaw(event string, data json.RawMessage) {
 		Timestamp: time.Now().Unix(),
 	}
 
+	w.enqueue(msg)
+}
+
+func (w *WSClient) enqueue(msg wsMessage) {
+	writeCh := w.writeCh.Load()
+	if writeCh == nil {
+		return
+	}
 	select {
-	case w.writeCh <- msg:
+	case *writeCh <- msg:
 	default:
-		nlog.Core().Warn("ws write channel full, skipping raw message", "event", event)
+		nlog.Core().Warn("ws write channel full, skipping message", "event", msg.Event)
 	}
 }

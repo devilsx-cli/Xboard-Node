@@ -1,9 +1,11 @@
 package singbox
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
 	"fmt"
 	"net"
+	"net/url"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -74,6 +76,7 @@ func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.Use
 	}
 
 	mergeCustomSingbox(cfg, kcfg)
+	mergePanelDNS(cfg, nc.Routes)
 	return cfg
 }
 
@@ -132,7 +135,7 @@ func outboundConfigToSingbox(oc model.OutboundConfig) M {
 	}
 
 	if oc.ProxyTag != "" {
-		m["proxy_tag"] = oc.ProxyTag
+		m["detour"] = oc.ProxyTag
 	}
 	return m
 }
@@ -200,13 +203,25 @@ func compilePanelRouteRule(pr model.RouteRule) []M {
 		return nil
 	}
 
-	var domains, cidrs []string
+	var domains, cidrs, ruleSets []string
 	for _, item := range pr.Match {
 		item = strings.TrimSpace(item)
 		if item == "" {
 			continue
 		}
 		item = strings.TrimPrefix(item, "*.")
+		if strings.HasPrefix(item, "geosite:") || strings.HasPrefix(item, "geoip:") {
+			ruleSets = append(ruleSets, strings.Replace(item, ":", "-", 1))
+			continue
+		}
+		if ip := net.ParseIP(item); ip != nil {
+			bits := 128
+			if ip.To4() != nil {
+				bits = 32
+			}
+			cidrs = append(cidrs, fmt.Sprintf("%s/%d", ip.String(), bits))
+			continue
+		}
 		if strings.Contains(item, "/") {
 			cidrs = append(cidrs, item)
 			continue
@@ -218,12 +233,6 @@ func compilePanelRouteRule(pr model.RouteRule) []M {
 	switch pr.Action {
 	case "direct":
 		outbound = "direct"
-	case "dns":
-		if pr.ActionValue != "" {
-			outbound = pr.ActionValue
-		} else {
-			outbound = "dns-out"
-		}
 	case "proxy":
 		if pr.ActionValue != "" {
 			outbound = pr.ActionValue
@@ -243,7 +252,79 @@ func compilePanelRouteRule(pr model.RouteRule) []M {
 			"outbound": outbound,
 		})
 	}
+	if len(ruleSets) > 0 {
+		compiled = append(compiled, M{"rule_set": ruleSets, "outbound": outbound})
+	}
+	if pr.Action == "dns" {
+		for _, rule := range compiled {
+			delete(rule, "outbound")
+			rule["action"] = "resolve"
+			rule["server"] = panelDNSName(pr.ActionValue)
+		}
+	}
 	return compiled
+}
+
+func panelDNSName(address string) string {
+	address = strings.TrimSpace(address)
+	if address == "" || address == "localhost" {
+		return "xboard-dns-local"
+	}
+	digest := sha256.Sum256([]byte(address))
+	return fmt.Sprintf("xboard-dns-%x", digest[:8])
+}
+
+func mergePanelDNS(cfg M, routes []model.RouteRule) {
+	var panelServers []M
+	seen := map[string]bool{panelDNSName(""): true}
+	configured := false
+	for _, route := range routes {
+		if route.Action != "dns" || len(route.Match) == 0 {
+			continue
+		}
+		configured = true
+		tag := panelDNSName(route.ActionValue)
+		if !seen[tag] {
+			panelServers = append(panelServers, panelDNSOptions(tag, strings.TrimSpace(route.ActionValue)))
+			seen[tag] = true
+		}
+	}
+	if !configured {
+		return
+	}
+	localTag := panelDNSName("")
+	dns, ok := cfg["dns"].(M)
+	if !ok {
+		dns = M{"final": localTag}
+	}
+	servers := kernel.MergeAppendList(nil, dns["servers"])
+	dns["servers"] = append(servers, append([]M{{"type": "local", "tag": localTag}}, panelServers...)...)
+	cfg["dns"] = dns
+}
+
+func panelDNSOptions(tag, address string) M {
+	options := M{"type": "udp", "tag": tag}
+	if strings.Contains(address, "://") {
+		if value, err := url.Parse(address); err == nil {
+			options["type"] = value.Scheme
+			address = value.Host
+			if value.Path != "" && (value.Scheme == "https" || value.Scheme == "h3") {
+				options["path"] = value.Path
+			}
+		}
+	}
+	if host, port, err := net.SplitHostPort(address); err == nil {
+		address = host
+		if value, err := strconv.Atoi(port); err == nil {
+			options["server_port"] = value
+		}
+	}
+	address = strings.Trim(address, "[]")
+	options["server"] = address
+	if net.ParseIP(address) == nil {
+		options["domain_resolver"] = panelDNSName("")
+	}
+	return options
 }
 
 func compileCustomRouteRule(rule model.CustomRouteRule) []M {

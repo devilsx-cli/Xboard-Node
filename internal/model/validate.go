@@ -39,6 +39,12 @@ func ValidateNodeSpec(n *NodeSpec, kcfg config.KernelConfig) error {
 	if err := validateTransportKernel(n.Network, kernelType); err != nil {
 		return err
 	}
+	if n.Protocol == "vless" && n.Decryption != "" && n.Decryption != "none" && kernelType == "singbox" {
+		return fmt.Errorf("VLESS encryption requires the xray kernel")
+	}
+	if n.Protocol == "shadowsocks" && n.Cipher == "2022-blake3-chacha20-poly1305" {
+		return fmt.Errorf("%s does not support multi-user SS2022 ChaCha20; use an SS2022 AES cipher", kernelType)
+	}
 	return nil
 }
 

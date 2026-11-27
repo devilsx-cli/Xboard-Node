@@ -150,6 +150,54 @@ func TestWSClient_ConnectAndReceiveDataEvents(t *testing.T) {
 	}
 }
 
+func TestWSClientDeliversEmptyUserList(t *testing.T) {
+	var events []WSEvent
+	w := NewWSClient("", "", 1, WSClientConfig{}, func(event WSEvent) { events = append(events, event) }, nil, nil)
+	w.handleDataEvent(wsMessage{Event: WSEventSyncUsers, Data: json.RawMessage(`{"users":[]}`)})
+	w.handleDataEvent(wsMessage{Event: WSEventSyncUsers, Data: json.RawMessage(`{}`)})
+	if len(events) != 1 || events[0].Users == nil || len(events[0].Users) != 0 {
+		t.Fatalf("expected one explicit empty snapshot, got %+v", events)
+	}
+}
+
+func TestWSClientConcurrentWritesAndDisconnect(t *testing.T) {
+	server := fakeWSServer(t, nil)
+	defer server.Close()
+	ready := make(chan struct{})
+	var once sync.Once
+	w := NewWSClient("ws://"+strings.TrimPrefix(server.URL, "http://"), "fixture", 1, WSClientConfig{}, func(WSEvent) {}, func(s WSStatusChange) {
+		if s.Connected {
+			once.Do(func() { close(ready) })
+		}
+	}, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	done := make(chan struct{})
+	go func() { defer close(done); w.Run(ctx) }()
+	select {
+	case <-ready:
+	case <-ctx.Done():
+		t.Fatal("node did not establish WebSocket connection")
+	}
+	cancelTimer := time.AfterFunc(100*time.Millisecond, cancel)
+	defer cancelTimer.Stop()
+	var workers sync.WaitGroup
+	for range 4 {
+		workers.Go(func() {
+			for ctx.Err() == nil {
+				w.SendRaw("fixture", json.RawMessage(`{}`))
+				time.Sleep(time.Millisecond)
+			}
+		})
+	}
+	workers.Wait()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("WebSocket client did not stop after cancellation")
+	}
+}
+
 func TestWSClient_ReconnectOnDisconnect(t *testing.T) {
 	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
 

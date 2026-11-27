@@ -141,6 +141,8 @@ func (m *Manager) Reconfigure(ctx context.Context, newCfg config.CertConfig) (bo
 		newCfg.CertDir = m.cfg.CertDir
 	}
 
+	oldCfg, oldMaterial := m.cfg, m.mat.Load()
+	oldTLS := m.TLSCert()
 	// If ACME is running and the new config materially differs (or switches
 	// away from ACME), tear down the old certmagic instance first.
 	if m.acmeStarted {
@@ -151,10 +153,11 @@ func (m *Manager) Reconfigure(ctx context.Context, newCfg config.CertConfig) (bo
 		}
 	}
 
-	oldTLS := m.TLSCert()
 	m.cfg = newCfg
 
 	if err := m.Start(ctx); err != nil {
+		m.cfg = oldCfg
+		m.mat.Store(oldMaterial)
 		return false, fmt.Errorf("cert reconfigure: %w", err)
 	}
 
@@ -268,6 +271,7 @@ func (m *Manager) Start(ctx context.Context) error {
 
 	switch mode {
 	case "none", "":
+		m.mat.Store(nil)
 		return nil
 	case "file":
 		return m.startFile()

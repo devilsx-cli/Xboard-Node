@@ -1,6 +1,7 @@
 package cert
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -17,6 +18,25 @@ import (
 
 	"github.com/cedar2025/xboard-node/internal/config"
 )
+
+func TestCertificateReconfigureKeepsLastMaterialOnErrorAndClearsExplicitNone(t *testing.T) {
+	ctx := context.Background()
+	manager := NewManager(config.CertConfig{CertMode: "self", Domain: "example.test", CertDir: t.TempDir()})
+	if err := manager.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	prior := manager.TLSCert()
+	if _, err := manager.Reconfigure(ctx, config.CertConfig{CertMode: "content", CertContent: "invalid", KeyContent: "invalid"}); err == nil {
+		t.Fatal("invalid material unexpectedly accepted")
+	}
+	if !bytes.Equal(manager.TLSCert().CertPEM, prior.CertPEM) {
+		t.Fatal("invalid update discarded the existing certificate")
+	}
+	changed, err := manager.Reconfigure(ctx, config.CertConfig{CertMode: "none"})
+	if err != nil || !changed || manager.TLSCert().HasCert() {
+		t.Fatalf("explicit none did not clear certificate: changed=%t err=%v", changed, err)
+	}
+}
 
 // generateSelfSignedPair returns a fresh self-signed certificate and matching
 // private key in PEM form, suitable for storing as a libdns/certmagic site
