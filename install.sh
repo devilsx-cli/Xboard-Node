@@ -18,18 +18,18 @@ BINARY_PATH="/usr/local/bin/xboard-node"
 SERVICE_NAME="xboard-node.service"
 SERVICE_PATH="/etc/systemd/system/${SERVICE_NAME}"
 CLI_PATH="/usr/local/bin/xbctl"
-INSTALLER_COPY_PATH="${INSTALL_ROOT}/install.sh"
-CLI_BINARY_SOURCE=""
+INSTALLER_COPY_PATH="${INSTALL_ROOT}/menu.sh"
 DEFAULT_HEALTH_PORT=65530
 DEFAULT_KERNEL="singbox"
 DEFAULT_MODE="node"
 DEFAULT_ACTION="install"
-DEFAULT_RELEASE_VERSION="latest"
+DEFAULT_RELEASE_VERSION="dev"
 DEFAULT_LOG_LEVEL="info"
 DEFAULT_KERNEL_LOG_LEVEL="warn"
-DEFAULT_DOWNLOAD_BASE="https://github.com/cedar2025/xboard-node/releases"
+DEFAULT_DOWNLOAD_BASE="https://github.com/devilsx-cli/Xboard-Node/releases"
 
 ACTION="${DEFAULT_ACTION}"
+INTERACTIVE_INSTALL=0
 MODE=""
 PANEL_URL=""
 TOKEN=""
@@ -50,10 +50,14 @@ YES=0
 ARCH=""
 OS=""
 DOWNLOAD_URL=""
+NODE_BUILD=""
+CLI_BUILD=""
+NODE_DOWNLOADED=0
+CLI_DOWNLOADED=0
 CURRENT_STATE="fresh"
 TMP_DIR=""
 BACKUP_PATH=""
-SERVICE_EXISTED=0
+SERVICE_WAS_ACTIVE=0
 CLEANUP_DONE=0
 
 log_info()  { echo -e "${GREEN}[INFO]${NC} $1"; }
@@ -73,88 +77,79 @@ cleanup_tmp() {
 
 load_health_port_from_config() {
     local cfg_path="$1"
+    local cli_path="${2:-$CLI_PATH}"
+    HEALTH_ENABLED=0
+    HEALTH_PORT=0
     if [ ! -f "$cfg_path" ]; then
         return
     fi
     local parsed
-    if [ -x "$CLI_PATH" ]; then
-        parsed=$("$CLI_PATH" config health-port --config "$cfg_path" 2>/dev/null)
+    if [ -x "$cli_path" ]; then
+        parsed=$("$cli_path" config health-port --config "$cfg_path" 2>/dev/null || true)
     else
-        parsed=$(grep -m1 'health_port:' "$cfg_path" 2>/dev/null | sed 's/.*health_port:[[:space:]]*//' | tr -cd '0-9')
+        parsed=$(grep -m1 'health_port:' "$cfg_path" 2>/dev/null | sed 's/.*health_port:[[:space:]]*//' | tr -cd '0-9' || true)
     fi
-    if [ -n "$parsed" ] && [ "$parsed" -ge 0 ] 2>/dev/null; then
+    if [[ "$parsed" =~ ^[0-9]+$ ]] && [ "$parsed" -gt 0 ]; then
         HEALTH_PORT="$parsed"
-        if [ "$HEALTH_PORT" -eq 0 ]; then
-            HEALTH_ENABLED=0
-        else
-            HEALTH_ENABLED=1
-        fi
+        HEALTH_ENABLED=1
+    fi
+}
+
+restore_backup_file() {
+    local backup_file="$BACKUP_PATH/$1"
+    local destination="$2"
+    if [ -f "$backup_file" ]; then
+        cp -p -- "$backup_file" "$destination"
+    else
+        rm -f -- "$destination"
     fi
 }
 
 rollback_install() {
     log_warn "Rolling back installation"
     if [ -n "$BACKUP_PATH" ] && [ -d "$BACKUP_PATH" ]; then
-        if [ -f "$BACKUP_PATH/xboard-node" ]; then
-            install -m 755 "$BACKUP_PATH/xboard-node" "$BINARY_PATH"
-        else
-            rm -f "$BINARY_PATH"
-        fi
-        if [ -f "$BACKUP_PATH/config.yml" ]; then
-            install -m 600 "$BACKUP_PATH/config.yml" "$CONFIG_FILE"
-        else
-            rm -f "$CONFIG_FILE"
-        fi
-        if [ -f "$BACKUP_PATH/credentials.env" ]; then
-            install -m 600 "$BACKUP_PATH/credentials.env" "$CREDENTIALS_FILE"
-        else
-            rm -f "$CREDENTIALS_FILE"
-        fi
-        if [ -f "$BACKUP_PATH/install-meta.json" ]; then
-            install -m 644 "$BACKUP_PATH/install-meta.json" "$INSTALL_META"
-        else
-            rm -f "$INSTALL_META"
-        fi
-        if [ -f "$BACKUP_PATH/xbctl" ]; then
-            install -m 755 "$BACKUP_PATH/xbctl" "$CLI_PATH"
-        else
-            rm -f "$CLI_PATH"
-        fi
-        if [ -f "$BACKUP_PATH/${SERVICE_NAME}" ]; then
-            install -m 644 "$BACKUP_PATH/${SERVICE_NAME}" "$SERVICE_PATH"
-        else
-            rm -f "$SERVICE_PATH"
+        systemctl stop "$SERVICE_NAME" >/dev/null 2>&1 || true
+        restore_backup_file xboard-node "$BINARY_PATH" || return 1
+        restore_backup_file xbctl "$CLI_PATH" || return 1
+        if [ "$ACTION" = "install" ]; then
+            restore_backup_file config.yml "$CONFIG_FILE" || return 1
+            restore_backup_file credentials.env "$CREDENTIALS_FILE" || return 1
+            restore_backup_file install-meta.json "$INSTALL_META" || return 1
+            if ! [ -f "$BACKUP_PATH/${SERVICE_NAME}" ]; then
+                systemctl disable "$SERVICE_NAME" >/dev/null 2>&1 || true
+            fi
+            restore_backup_file "$SERVICE_NAME" "$SERVICE_PATH" || return 1
+            systemctl daemon-reload || return 1
         fi
     fi
     load_health_port_from_config "$CONFIG_FILE"
-    systemctl daemon-reload || true
-    if [ "$SERVICE_EXISTED" -eq 1 ] || [ -f "$SERVICE_PATH" ]; then
+    if [ "$SERVICE_WAS_ACTIVE" -eq 1 ]; then
         systemctl reset-failed "$SERVICE_NAME" >/dev/null 2>&1 || true
-        systemctl restart "$SERVICE_NAME" >/dev/null 2>&1 || true
+        systemctl start "$SERVICE_NAME" || return 1
         if ! wait_for_health; then
             log_error "Rollback completed but restored service did not become healthy"
             show_recent_logs
             return 1
         fi
-    else
-        systemctl disable "$SERVICE_NAME" >/dev/null 2>&1 || true
     fi
     log_warn "Rollback complete"
 }
 
 on_error() {
-    local exit_code=$?
+    local exit_code=${2:-$?}
     local line_no=${1:-unknown}
     if [ "$exit_code" -ne 0 ]; then
         log_error "Install failed at line ${line_no} (exit=${exit_code})"
         if [ -n "$BACKUP_PATH" ]; then
-            rollback_install || true
+            rollback_install || log_error "自动回滚失败，请从 ${BACKUP_PATH} 恢复。"
         fi
     fi
     cleanup_tmp
     exit "$exit_code"
 }
 trap 'on_error $LINENO' ERR
+trap 'on_error $LINENO 130' INT
+trap 'on_error $LINENO 143' TERM
 trap cleanup_tmp EXIT
 
 usage() {
@@ -163,8 +158,12 @@ usage() {
   xboard-node Installer
 
   ACTIONS:
-    install      Install or reconcile the configured deployment (default)
-    upgrade      Upgrade binary and restart service
+    menu         打开管理菜单（不带参数时）
+    migrate      从官方一键脚本部署切换到本 fork
+    install      Install or reconcile the configured deployment
+    upgrade      Update binaries using the existing configuration
+    logs         Show the last 100 service log lines
+    start | stop | restart
     uninstall    Remove installed service and binary (config kept unless --purge)
     status       Show current installation status
     help         Show this help
@@ -186,7 +185,7 @@ usage() {
   OPTIONAL:
     --node-type, -T     Explicit node type for node mode
     --kernel, -k        singbox or xray (default: singbox)
-    --version           Release version or latest (default: latest)
+    --version           Release tag or latest (default: dev)
     --binary            Use a local xboard-node binary path instead of downloading
     --xbctl-binary      Use a local xbctl binary path instead of downloading
     --health-port       Local health port (default: 65530, use 0 to disable)
@@ -197,10 +196,10 @@ usage() {
     --yes, -y           Non-interactive confirmation for destructive operations
 
   EXAMPLES:
-    sudo bash install.sh --panel https://panel.example.com --token TOKEN --node-id 1
-    sudo bash install.sh --panel https://panel.example.com --token TOKEN --machine-id 1
-    sudo bash install.sh upgrade
-    sudo bash install.sh uninstall --purge --yes
+    bash install.sh
+    bash install.sh install --panel https://panel.example.com --token TOKEN --node-id 1
+    bash install.sh upgrade
+    bash install.sh uninstall --purge --yes
 
 HELP
 }
@@ -209,8 +208,12 @@ parse_args() {
     local positional=()
     while [ $# -gt 0 ]; do
         case "$1" in
-            install|upgrade|uninstall|status|help)
+            menu|migrate|install|upgrade|uninstall|status|logs|start|stop|restart|help)
                 ACTION="$1"
+                shift
+                ;;
+            --interactive)
+                INTERACTIVE_INSTALL=1
                 shift
                 ;;
             --mode)
@@ -319,7 +322,7 @@ parse_args() {
 
 check_root() {
     if [ "$(id -u)" -ne 0 ]; then
-        log_error "Please run as root or with sudo"
+        log_error '请先用 su - 进入 root shell，再运行此命令。'
         exit 1
     fi
 }
@@ -469,11 +472,11 @@ select_binary_source() {
         echo "$BINARY_SOURCE"
         return
     fi
-    if [ -f "./xboard-node" ]; then
+    if [ "$ACTION" = "install" ] && [ "$INTERACTIVE_INSTALL" -eq 0 ] && [ -f "./xboard-node" ]; then
         echo "./xboard-node"
         return
     fi
-    if [ -f "./xboard-node-linux-${ARCH}" ]; then
+    if [ "$ACTION" = "install" ] && [ "$INTERACTIVE_INSTALL" -eq 0 ] && [ -f "./xboard-node-linux-${ARCH}" ]; then
         echo "./xboard-node-linux-${ARCH}"
         return
     fi
@@ -503,9 +506,10 @@ stage_binary() {
             log_error "Failed to download binary from ${DOWNLOAD_URL}"
             exit 1
         fi
+        NODE_DOWNLOADED=1
     fi
     chmod +x "$staged"
-    if ! "$staged" -v >/dev/null 2>&1; then
+    if ! NODE_BUILD=$("$staged" -v 2>/dev/null); then
         log_error "Downloaded binary failed version check"
         exit 1
     fi
@@ -520,9 +524,9 @@ stage_xbctl() {
             exit 1
         fi
         local_src="$CLI_BINARY_SOURCE"
-    elif [ -f "./xbctl" ]; then
+    elif [ "$ACTION" = "install" ] && [ "$INTERACTIVE_INSTALL" -eq 0 ] && [ -f "./xbctl" ]; then
         local_src="./xbctl"
-    elif [ -f "./xbctl-linux-${ARCH}" ]; then
+    elif [ "$ACTION" = "install" ] && [ "$INTERACTIVE_INSTALL" -eq 0 ] && [ -f "./xbctl-linux-${ARCH}" ]; then
         local_src="./xbctl-linux-${ARCH}"
     fi
     if [ -n "$local_src" ]; then
@@ -535,11 +539,37 @@ stage_xbctl() {
             log_error "Failed to download xbctl from ${DOWNLOAD_URL}"
             exit 1
         fi
+        CLI_DOWNLOADED=1
     fi
     chmod +x "$staged"
-    if ! "$staged" version > /dev/null 2>&1; then
+    if ! CLI_BUILD=$("$staged" version 2>/dev/null); then
         log_error "Downloaded xbctl failed version check"
         exit 1
+    fi
+}
+
+stage_release_menu() {
+    if [ "$NODE_DOWNLOADED" -ne 1 ] || [ "$CLI_DOWNLOADED" -ne 1 ]; then
+        return
+    fi
+    if [ "${NODE_BUILD#xboard-node }" != "${CLI_BUILD#xbctl }" ]; then
+        log_error '节点和 xbctl 的构建版本不一致，请在发布完成后重试。'
+        exit 1
+    fi
+    if [ "$RELEASE_VERSION" = "$DEFAULT_RELEASE_VERSION" ] && ! "$TMP_DIR/xbctl" help | grep -Fx '  xbctl menu' >/dev/null; then
+        log_error '当前 dev 发布还没有菜单版 xbctl，请在发布完成后重试。'
+        exit 1
+    fi
+
+    local ref=${CLI_BUILD#xbctl }
+    ref=${ref%% *}
+    if ! [[ "$ref" =~ ^[0-9a-f]{40}$ ]]; then
+        return
+    fi
+    local url="https://raw.githubusercontent.com/devilsx-cli/Xboard-Node/${ref}/install.sh"
+    if ! curl -fsSL "$url" -o "$TMP_DIR/menu.sh" || ! "$BASH" -n "$TMP_DIR/menu.sh"; then
+        rm -f -- "$TMP_DIR/menu.sh"
+        log_warn '当前发布未提供可用的菜单脚本，将继续使用本地菜单。'
     fi
 }
 
@@ -550,13 +580,15 @@ render_config() {
         --panel-url "$PANEL_URL"
         --kernel "${KERNEL_TYPE:-singbox}"
         --health-port "${HEALTH_PORT:-0}"
-        --token "$TOKEN"
         --version "$RELEASE_VERSION"
         --output "$TMP_DIR/config.yml"
         --credentials-out "$TMP_DIR/credentials.env"
         --meta "$TMP_DIR/install-meta.json"
         --install-root "$INSTALL_ROOT"
     )
+    if [ "$INTERACTIVE_INSTALL" -eq 0 ]; then
+        init_args+=(--token "$TOKEN")
+    fi
     if [ -f "$CONFIG_FILE" ]; then
         init_args+=(--config "$CONFIG_FILE")
     fi
@@ -579,7 +611,7 @@ render_config() {
     fi
 
     local output
-    output=$("$TMP_DIR/xbctl" "${init_args[@]}") || {
+    output=$(XBOARD_NODE_INSTALL_TOKEN="$TOKEN" "$TMP_DIR/xbctl" "${init_args[@]}") || {
         log_error "xbctl config init failed"
         exit 1
     }
@@ -592,7 +624,7 @@ render_service() {
     cat >"$TMP_DIR/${SERVICE_NAME}" <<EOF_UNIT
 [Unit]
 Description=Xboard Node Backend
-Documentation=https://github.com/cedar2025/xboard-node
+Documentation=https://github.com/devilsx-cli/Xboard-Node
 After=network-online.target
 Wants=network-online.target
 
@@ -614,34 +646,46 @@ EOF_UNIT
 }
 
 backup_existing_state() {
-    BACKUP_PATH="${BACKUP_DIR}/$(date +%Y%m%d-%H%M%S)"
-    mkdir -p "$BACKUP_PATH"
+    local backup
+    backup=$(mktemp -d "${BACKUP_DIR}/$(date +%Y%m%d-%H%M%S).XXXXXX")
     if [ -x "$BINARY_PATH" ]; then
-        cp "$BINARY_PATH" "$BACKUP_PATH/xboard-node"
+        cp -p "$BINARY_PATH" "$backup/xboard-node"
     fi
     if [ -x "$CLI_PATH" ]; then
-        cp "$CLI_PATH" "$BACKUP_PATH/xbctl"
+        cp -p "$CLI_PATH" "$backup/xbctl"
     fi
     if [ -f "$CONFIG_FILE" ]; then
-        cp "$CONFIG_FILE" "$BACKUP_PATH/config.yml"
+        cp -p "$CONFIG_FILE" "$backup/config.yml"
     fi
     if [ -f "$CREDENTIALS_FILE" ]; then
-        cp "$CREDENTIALS_FILE" "$BACKUP_PATH/credentials.env"
+        cp -p "$CREDENTIALS_FILE" "$backup/credentials.env"
     fi
     if [ -f "$INSTALL_META" ]; then
-        cp "$INSTALL_META" "$BACKUP_PATH/install-meta.json"
+        cp -p "$INSTALL_META" "$backup/install-meta.json"
     fi
     if [ -f "$SERVICE_PATH" ]; then
-        cp "$SERVICE_PATH" "$BACKUP_PATH/${SERVICE_NAME}"
-        SERVICE_EXISTED=1
-    else
-        SERVICE_EXISTED=0
+        cp -p "$SERVICE_PATH" "$backup/${SERVICE_NAME}"
     fi
+    if systemctl is-active --quiet "$SERVICE_NAME"; then
+        SERVICE_WAS_ACTIVE=1
+    fi
+    BACKUP_PATH="$backup"
 }
 
 stop_existing_service() {
-    if [ -f "$SERVICE_PATH" ] || systemctl is-active "$SERVICE_NAME" >/dev/null 2>&1; then
-        systemctl stop "$SERVICE_NAME" >/dev/null 2>&1 || true
+    if [ "$SERVICE_WAS_ACTIVE" -eq 1 ]; then
+        systemctl stop "$SERVICE_NAME"
+    fi
+}
+
+save_menu() {
+    local menu_source="$0"
+    if [ -f "$TMP_DIR/menu.sh" ]; then
+        menu_source="$TMP_DIR/menu.sh"
+    fi
+    if [ -f "$menu_source" ] && ! [ "$menu_source" -ef "$INSTALLER_COPY_PATH" ]; then
+        install -m 755 -- "$menu_source" "${INSTALLER_COPY_PATH}.new"
+        mv -f -- "${INSTALLER_COPY_PATH}.new" "$INSTALLER_COPY_PATH"
     fi
 }
 
@@ -651,11 +695,7 @@ install_staged_files() {
     install -m 600 "$TMP_DIR/config.yml" "$CONFIG_FILE"
     install -m 600 "$TMP_DIR/credentials.env" "$CREDENTIALS_FILE"
     install -m 644 "$TMP_DIR/install-meta.json" "$INSTALL_META"
-    if [ -f "$0" ] && [ "$(realpath "$0")" != "$(realpath "$INSTALLER_COPY_PATH" 2>/dev/null || echo "$INSTALLER_COPY_PATH")" ]; then
-        install -m 755 "$0" "$INSTALLER_COPY_PATH"
-    fi
     install -m 755 "$TMP_DIR/xbctl" "$CLI_PATH"
-    ln -sf "$CLI_PATH" /usr/bin/xbctl 2>/dev/null || true
     install -m 644 "$TMP_DIR/${SERVICE_NAME}" "$SERVICE_PATH"
     systemctl daemon-reload
     systemctl enable "$SERVICE_NAME" > /dev/null 2>&1
@@ -703,18 +743,32 @@ start_service() {
 }
 
 perform_install() {
-    validate_install_request
     detect_current_state
+    if [ "$INTERACTIVE_INSTALL" -eq 1 ]; then
+        if [ "$CURRENT_STATE" != "fresh" ]; then
+            log_error "检测到节点文件。已有完整部署请选择迁移或更新。"
+            exit 1
+        fi
+        prompt_install
+    fi
+    validate_install_request
     require_reconfigure_confirmation
+    install_dependencies
     TMP_DIR=$(mktemp -d)
     ensure_dirs
     stage_binary
     stage_xbctl
+    stage_release_menu
     render_config
     render_service
     backup_existing_state
     install_staged_files
     start_service
+    save_menu
+    BACKUP_PATH=""
+    if [ ! -e /usr/bin/xbctl ] || [ -L /usr/bin/xbctl ]; then
+        ln -sf "$CLI_PATH" /usr/bin/xbctl 2>/dev/null || true
+    fi
 
     log_info "Installation succeeded"
     log_info "Service: ${SERVICE_NAME}"
@@ -728,29 +782,39 @@ perform_install() {
 
 perform_upgrade() {
     detect_current_state
-    if [ "$CURRENT_STATE" = "fresh" ]; then
-        log_warn "No existing install found; falling back to install"
-        perform_install
-        return
+    if [ "$CURRENT_STATE" != "installed" ]; then
+        log_error "需要现有的一键脚本部署（程序、配置和 systemd 单元）。当前状态：${CURRENT_STATE}"
+        exit 1
+    fi
+    if [ "$ACTION" = "upgrade" ] && [ "$INTERACTIVE_INSTALL" -eq 1 ] && ! [ -f "$INSTALLER_COPY_PATH" ]; then
+        log_error '请先选择 3 迁移官方 Xboard-Node。'
+        exit 1
     fi
     TMP_DIR=$(mktemp -d)
-    ensure_dirs
+    (umask 077; mkdir -p "$BACKUP_DIR")
     stage_binary
     stage_xbctl
-    render_service
+    stage_release_menu
+    load_health_port_from_config "$CONFIG_FILE" "$TMP_DIR/xbctl"
     backup_existing_state
+    stop_existing_service
     install -m 755 "$TMP_DIR/xboard-node" "$BINARY_PATH"
     install -m 755 "$TMP_DIR/xbctl" "$CLI_PATH"
-    ln -sf "$CLI_PATH" /usr/bin/xbctl 2>/dev/null || true
-    install -m 644 "$TMP_DIR/${SERVICE_NAME}" "$SERVICE_PATH"
-    systemctl daemon-reload
-    systemctl restart "$SERVICE_NAME"
-    if ! wait_for_health; then
-        log_error "Upgrade health check failed"
-        show_recent_logs
-        return 1
+    if [ "$SERVICE_WAS_ACTIVE" -eq 1 ]; then
+        systemctl start "$SERVICE_NAME"
+        sleep 1
+        if ! wait_for_health; then
+            log_error "节点健康检查失败，开始恢复原二进制。"
+            show_recent_logs
+            return 1
+        fi
+    else
+        log_info "节点原先已停止。可通过菜单启动并查看状态。"
     fi
-    log_info "Upgrade succeeded"
+    save_menu
+    local completed_backup="$BACKUP_PATH"
+    BACKUP_PATH=""
+    log_info "操作完成，备份位于 ${completed_backup}"
 }
 
 confirm_uninstall() {
@@ -789,8 +853,11 @@ perform_uninstall() {
 perform_status() {
     detect_current_state
     echo
-    echo -e "${BOLD}xboard-node install status${NC}"
-    echo "  state:   ${CURRENT_STATE}"
+    echo -e "${BOLD}Xboard-Node 状态${NC}"
+    echo "  部署：${CURRENT_STATE}"
+    if [ -x "$BINARY_PATH" ]; then
+        "$BINARY_PATH" -v || true
+    fi
     if [ -f "$INSTALL_META" ]; then
         echo "  meta:    ${INSTALL_META}"
         if [ -x "$CLI_PATH" ]; then
@@ -811,7 +878,79 @@ perform_status() {
     fi
 }
 
+prompt_install() {
+    local selection
+    read -r -p '模式 [1 单节点 / 2 机器，默认 1]：' selection
+    case "$selection" in
+        1|'') MODE=node ;;
+        2) MODE=machine ;;
+        *) log_error '请选择 1 或 2。'; exit 1 ;;
+    esac
+    read -r -p '面板地址（例如 https://panel.example.com）：' PANEL_URL
+    if [ "$MODE" = machine ]; then
+        read -r -p '机器 ID：' MACHINE_ID
+    else
+        read -r -p '节点 ID：' NODE_ID
+    fi
+    read -r -p '内核 [singbox/xray，默认 singbox]：' KERNEL_TYPE
+    KERNEL_TYPE=${KERNEL_TYPE:-$DEFAULT_KERNEL}
+    read -r -s -p '面板下发的令牌：' TOKEN
+    printf '\n'
+}
+
+perform_menu() {
+    if ! [ -f "$0" ]; then
+        log_error '请先下载脚本到本地，再用 bash 运行。'
+        exit 1
+    fi
+    local selection action
+    while true; do
+        detect_current_state
+        printf '\n%bXboard-Node 后端管理%b\n' "$CYAN$BOLD" "$NC"
+        if [ "$CURRENT_STATE" = "fresh" ]; then
+            printf '服务状态  %b未安装%b\n' "$YELLOW" "$NC"
+        elif systemctl is-active --quiet "$SERVICE_NAME"; then
+            printf '服务状态  %b运行中%b\n' "$GREEN" "$NC"
+        else
+            printf '服务状态  %b未运行%b\n' "$YELLOW" "$NC"
+        fi
+        cat <<'MENU'
+────────────────────────────────
+  1. 安装
+  2. 更新
+  3. 迁移官方 Xboard-Node
+────────────────────────────────
+  4. 启动
+  5. 停止
+  6. 重启
+  7. 查看状态
+  8. 查看运行日志
+────────────────────────────────
+  0. 退出
+MENU
+        read -r -p '请选择 [0–8]：' selection || return 0
+        case "$selection" in
+            1) action=install ;;
+            2) action=upgrade ;;
+            3) action=migrate ;;
+            4) action=start ;;
+            5) action=stop ;;
+            6) action=restart ;;
+            7) action=status ;;
+            8) action=logs ;;
+            0) return 0 ;;
+            *) log_warn '请输入菜单编号。'; continue ;;
+        esac
+        if ! "$BASH" "$0" "$action" --interactive; then
+            log_warn '操作失败，请检查上方输出。'
+        fi
+    done
+}
+
 main() {
+    if [ "$#" -eq 0 ]; then
+        ACTION=menu
+    fi
     parse_args "$@"
     case "$ACTION" in
         help)
@@ -823,20 +962,39 @@ main() {
             perform_status
             exit 0
             ;;
+        logs)
+            ensure_systemd
+            journalctl -u "$SERVICE_NAME" -n 100 --no-pager
+            exit 0
+            ;;
     esac
 
     check_root
-    detect_arch
-    detect_os
     ensure_systemd
-    install_dependencies
+    if [ "$ACTION" = "menu" ]; then
+        perform_menu
+        return
+    fi
+
+    exec {LOCK_FD}>/run/xboard-node-install.lock
+    if ! flock -n "$LOCK_FD"; then
+        log_error '节点正在执行另一项管理操作，或 flock 不可用。'
+        exit 1
+    fi
 
     case "$ACTION" in
         install)
+            detect_arch
+            detect_os
             perform_install
             ;;
-        upgrade)
+        migrate|upgrade)
+            detect_arch
             perform_upgrade
+            ;;
+        start|stop|restart)
+            systemctl "$ACTION" "$SERVICE_NAME"
+            log_info '服务操作已完成。'
             ;;
         uninstall)
             perform_uninstall

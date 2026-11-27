@@ -30,7 +30,9 @@ const (
 	serviceName            = "xboard-node.service"
 	serviceFilePath        = "/etc/systemd/system/xboard-node.service"
 	defaultInstallRoot     = "/etc/xboard-node"
-	downloadBase           = "https://github.com/cedar2025/xboard-node/releases"
+	defaultMenuPath        = defaultInstallRoot + "/menu.sh"
+	downloadBase           = "https://github.com/devilsx-cli/Xboard-Node/releases"
+	defaultReleaseVersion  = "dev"
 )
 
 var (
@@ -54,7 +56,7 @@ type fileRootConfig struct {
 	WS        *config.WSConfig   `yaml:"ws,omitempty"`
 	Runtime   *fileRuntimeConfig `yaml:"runtime,omitempty"`
 	Cert      *config.CertConfig `yaml:"cert,omitempty"`
-	Instances []fileInstance      `yaml:"instances,omitempty"`
+	Instances []fileInstance     `yaml:"instances,omitempty"`
 }
 
 type fileInstance struct {
@@ -154,6 +156,11 @@ func run(args []string) error {
 		return nil
 	}
 	switch args[0] {
+	case "menu":
+		if err := ensureRoot("menu"); err != nil {
+			return err
+		}
+		return runCommand("bash", defaultMenuPath, "menu")
 	case "status":
 		return runStatus()
 	case "list":
@@ -198,6 +205,7 @@ func run(args []string) error {
 func printUsage() {
 	fmt.Println(`xbctl commands:
   xbctl help
+  xbctl menu
   xbctl status
   xbctl list [--output text|json]
   xbctl instance list [--output text|json]
@@ -386,7 +394,11 @@ func runUpgrade(args []string) error {
 		return err
 	}
 
-	version := "latest"
+	if fileExists(defaultMenuPath) {
+		return runCommand("bash", append([]string{defaultMenuPath, "upgrade"}, args...)...)
+	}
+
+	version := defaultReleaseVersion
 	for i := 0; i < len(args); i++ {
 		if args[i] == "--version" && i+1 < len(args) {
 			version = args[i+1]
@@ -587,7 +599,7 @@ func runUninstall(args []string) error {
 
 func ensureRoot(cmd string) error {
 	if os.Geteuid() != 0 {
-		return fmt.Errorf("%s requires root privileges; run with sudo", cmd)
+		return fmt.Errorf("%s requires a root shell", cmd)
 	}
 	return nil
 }
@@ -1318,6 +1330,9 @@ func runConfigInit(args []string) error {
 	}
 	if mode == "machine" && machineID <= 0 {
 		return errors.New("--machine-id is required for machine mode")
+	}
+	if token == "" {
+		token = os.Getenv("XBOARD_NODE_INSTALL_TOKEN")
 	}
 
 	// Build the new instance.
