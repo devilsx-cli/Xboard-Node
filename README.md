@@ -1,70 +1,25 @@
-# xboard-node
+# Xboard-Node
 
-Node backend for [Xboard](https://github.com/cedar2025/Xboard). Supports `sing-box` / `xray-core` dual kernels.
+基于 [cedar2025/Xboard-Node](https://github.com/cedar2025/Xboard-Node) 的节点维护分支，配合 [Xboard 面板](https://github.com/devilsx-cli/Xboard) 使用，支持 sing-box 和 xray-core。后续改动将围绕 WebSocket 通信、节点管理、协议支持和节点更新展开。
 
-> **Disclaimer**: This project is for educational and learning purposes only.
+## 部署（Linux 一键脚本）
 
-## Features
-
-- Protocols: V2Ray family, Trojan, Shadowsocks, Hysteria2, TUIC, AnyTLS
-- Sync: WebSocket push + REST polling dual channel
-- User controls: speed limit, device limit, alive-IP tracking, hot update
-- Deploy modes: node mode, machine mode, standalone mode
-- Multi-instance: single process binding multiple panels / nodes
-
-## Install
-
-### Docker
+在使用 systemd 的 Linux 服务器上执行。先在面板创建节点，再把命令中的域名、令牌和 ID 换成面板里的值。
 
 ```bash
-docker run -d --restart=always --network=host \
-  -e apiHost=https://panel.com -e apiKey=TOKEN -e nodeID=1 \
-  ghcr.io/cedar2025/xboard-node:latest
+curl -fL https://raw.githubusercontent.com/devilsx-cli/Xboard-Node/dev/install.sh -o xboard-node-install.sh
+sudo bash xboard-node-install.sh install --mode node \
+  --panel https://panel.example.com --token '节点令牌' --node-id 1
 ```
 
-### Docker Compose
+机器模式使用 `--mode machine` 和 `--machine-id`，并填写该机器的令牌。安装完成后可用 `sudo xbctl status` 查看服务状态。脚本当前从上游 Releases 下载二进制。
 
-```bash
-git clone -b compose --depth 1 https://github.com/cedar2025/xboard-node.git
-cd xboard-node
-vim config/config.yml   # set panel.url / token / node_id
-docker compose up -d
-```
+## 更新已有节点
 
-### Installer (Linux systemd)
+节点通过 systemd 运行，配置保存在 `/etc/xboard-node/`。升级前备份该目录，保留当前的面板地址、节点或机器 ID 和令牌。
 
-```bash
-# Node mode
-curl -fsSL https://raw.githubusercontent.com/cedar2025/xboard-node/dev/install.sh | \
-  sudo bash -s -- --mode node --panel https://panel.example.com --token TOKEN --node-id 1
+本仓库发布独立版本后，从 [Releases](https://github.com/devilsx-cli/Xboard-Node/releases) 下载与服务器架构匹配的 `xboard-node` 和 `xbctl`，再用安装脚本的 `upgrade --binary` 和 `--xbctl-binary` 参数指定已下载的文件。更新后用 `sudo xbctl status` 检查服务，并在面板确认节点已重新上线。
 
-# Machine mode
-curl -fsSL https://raw.githubusercontent.com/cedar2025/xboard-node/dev/install.sh | \
-  sudo bash -s -- --mode machine --panel https://panel.example.com --token TOKEN --machine-id 1
+## 许可证
 
-## xbctl
-
-Run `xbctl` after installation for help. Common commands:
-
-```bash
-xbctl list                          # list all instances
-xbctl status                        # running status
-xbctl bind add-node --panel URL --token TOKEN --node-id 1
-xbctl bind add-machine --panel URL --token TOKEN --machine-id 1
-xbctl bind remove-node --panel URL --node-id 1
-xbctl service restart
-```
-
-## Configuration
-
-Legacy single-panel config is fully compatible. Appending bindings auto-migrates to `instances` format. See `config.yml.example`.
-
-## Extensions
-
-- Custom routes: [docs-custom-routes.md](docs-custom-routes.md)
-- Custom outbounds: [docs-custom-outbounds.md](docs-custom-outbounds.md)
-- DNS providers (ACME DNS-01): [docs-dns-providers.md](docs-dns-providers.md)
-
-## License
-
-MPL-2.0.
+MPL-2.0
