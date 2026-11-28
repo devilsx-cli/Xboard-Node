@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"text/tabwriter"
 	"time"
 
@@ -160,7 +161,11 @@ func run(args []string) error {
 		if err := ensureRoot("menu"); err != nil {
 			return err
 		}
-		return runCommand("bash", defaultMenuPath, "menu")
+		bash, err := exec.LookPath("bash")
+		if err != nil {
+			return err
+		}
+		return syscall.Exec(bash, []string{"bash", defaultMenuPath, "menu"}, os.Environ())
 	case "status":
 		return runStatus()
 	case "list":

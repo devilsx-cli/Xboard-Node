@@ -174,7 +174,11 @@ on_error() {
     local exit_code=${2:-$?}
     local line_no=${1:-unknown}
     if [ "$exit_code" -ne 0 ]; then
-        log_error "操作失败（脚本第 ${line_no} 行，退出码 ${exit_code}）。"
+        if [ "$exit_code" -eq 130 ] && [ "$INTERACTIVE_INSTALL" -eq 1 ]; then
+            log_info '操作已取消。'
+        else
+            log_error "操作失败（脚本第 ${line_no} 行，退出码 ${exit_code}）。"
+        fi
         if [ -n "$NEW_UNIT" ]; then
             rollback_new_node || log_error '新增服务的清理未完成。'
         fi
@@ -188,8 +192,19 @@ on_error() {
     cleanup_tmp
     exit "$exit_code"
 }
+
+on_interrupt() {
+    case "$ACTION" in
+        menu|nodes)
+            printf '\n'
+            exit 0
+            ;;
+    esac
+    on_error "$1" 130
+}
+
 trap 'on_error $LINENO' ERR
-trap 'on_error $LINENO 130' INT
+trap 'on_interrupt $LINENO' INT
 trap 'on_error $LINENO 143' TERM
 trap cleanup_tmp EXIT
 
@@ -1211,11 +1226,21 @@ perform_node_edit() {
             return 1
         fi
     done
+    read -r -a editor <<<"${VISUAL:-${EDITOR:-}}"
+    if [ "${#editor[@]}" -eq 0 ]; then
+        if command -v nano >/dev/null 2>&1; then
+            editor=(nano)
+        elif command -v vi >/dev/null 2>&1; then
+            editor=(vi)
+        else
+            log_error '未找到编辑器。请安装 nano 或设置 VISUAL、EDITOR。'
+            return 1
+        fi
+    fi
     config=$(realpath -e -- "$config")
     (umask 077; mkdir -p -- "$BACKUP_DIR")
     EDIT_STAGED=$(mktemp "${config%/*}/.xboard-node-edit.XXXXXX")
     cp -- "$config" "$EDIT_STAGED"
-    read -r -a editor <<<"${VISUAL:-${EDITOR:-vi}}"
     if ! "${editor[@]}" "$EDIT_STAGED"; then
         log_warn '已取消编辑，原配置仍在使用。'
         return 0
@@ -1284,8 +1309,13 @@ redraw_menu_screen() {
 }
 
 run_menu_action() {
+    local status=0
     redraw_menu_screen
-    if ! "$BASH" "$0" "$1" --interactive; then
+    "$BASH" "$0" "$1" --interactive || status=$?
+    if [ "$status" -eq 130 ]; then
+        return 1
+    fi
+    if [ "$status" -ne 0 ]; then
         log_warn '操作失败，请检查上方输出。'
     fi
     if menu_has_screen; then
