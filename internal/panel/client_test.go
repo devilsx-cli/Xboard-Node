@@ -216,7 +216,7 @@ func TestReportFallsBackOnlyWhenLegacyEndpointsAreNeeded(t *testing.T) {
 				}
 			})
 			defer ts.Close()
-			err := client.Report("batch-id", map[int][2]int64{1: {10, 20}}, nil, nil, 0, [2]uint64{}, [2]uint64{}, [2]uint64{}, nil)
+			err := client.Report("batch-id", "", map[int][2]int64{1: {10, 20}}, nil, nil, 0, [2]uint64{}, [2]uint64{}, [2]uint64{}, nil)
 			wantFallback := status == http.StatusNotFound || status == http.StatusMethodNotAllowed
 			if (len(legacy) == 1) != wantFallback {
 				t.Fatalf("unexpected legacy requests for status %d", status)

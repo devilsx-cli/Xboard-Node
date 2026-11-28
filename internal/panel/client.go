@@ -116,7 +116,7 @@ func (c *Client) Handshake() (*HandshakeResponse, error) {
 // The optional metrics map allows the node to submit richer telemetry
 // (active connections, per-core CPU, GC stats, limiter hits, etc.)
 // without changing the core schema of status.
-func (c *Client) Report(reportID string, traffic map[int][2]int64, alive map[int][]string, online map[int]int,
+func (c *Client) Report(reportID, confirmedReportID string, traffic map[int][2]int64, alive map[int][]string, online map[int]int,
 	cpu float64, mem, swap, disk [2]uint64,
 	metrics map[string]interface{},
 ) error {
@@ -124,6 +124,9 @@ func (c *Client) Report(reportID string, traffic map[int][2]int64, alive map[int
 		return c.reportLegacy(traffic, alive, cpu, mem, swap, disk)
 	}
 	payload := make(map[string]interface{})
+	if confirmedReportID != "" {
+		payload["confirmed_report_id"] = confirmedReportID
+	}
 
 	if len(traffic) > 0 {
 		if reportID != "" {

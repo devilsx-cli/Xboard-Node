@@ -15,8 +15,9 @@ import (
 
 func TestReportRetryKeepsTheTrafficBatchAndSeparatesNewUsage(t *testing.T) {
 	type report struct {
-		ID      string           `json:"report_id"`
-		Traffic map[int][2]int64 `json:"traffic"`
+		ID          string           `json:"report_id"`
+		ConfirmedID string           `json:"confirmed_report_id"`
+		Traffic     map[int][2]int64 `json:"traffic"`
 	}
 	var mu sync.Mutex
 	var reports []report
@@ -64,5 +65,8 @@ func TestReportRetryKeepsTheTrafficBatchAndSeparatesNewUsage(t *testing.T) {
 	}
 	if _, err := uuid.Parse(reports[2].ID); err != nil || reports[2].ID == reports[0].ID || reports[2].Traffic[1] != [2]int64{30, 40} {
 		t.Fatalf("new usage did not get an independent batch: %+v", reports[2])
+	}
+	if reports[0].ConfirmedID != "" || reports[1].ConfirmedID != "" || reports[2].ConfirmedID != reports[0].ID {
+		t.Fatalf("unexpected acknowledgement of a traffic batch: %+v", reports)
 	}
 }

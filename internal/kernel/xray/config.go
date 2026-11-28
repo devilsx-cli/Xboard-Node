@@ -18,6 +18,12 @@ import (
 // M is a shorthand for building JSON-like maps
 type M = map[string]interface{}
 
+var blockedDestinationCIDRs = []string{
+	"10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
+	"172.16.0.0/12", "192.0.0.0/24", "192.168.0.0/16", "198.18.0.0/15",
+	"fc00::/7", "fe80::/10", "::1/128",
+}
+
 func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
 	var outbounds []M
 	tags := make(map[string]bool)
@@ -80,12 +86,42 @@ func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.Use
 	}
 
 	// Merge panel routes and static config routes
-	cfg["routing"] = buildRouting(nc.Routes, nc.CustomRouteRules, mergeRouteList(nc.CustomRoutes, kcfg.CustomRoute))
-	if servers := panelDNSServers(nc.Routes); len(servers) > 0 {
-		cfg["dns"] = M{"servers": append(servers, "localhost")}
+	routing := buildRouting(nc.Routes, nc.CustomRouteRules, mergeRouteList(nc.CustomRoutes, kcfg.CustomRoute))
+	cfg["routing"] = routing
+	mergeCustomXray(cfg, kcfg)
+	_, hasCustomDNS := cfg["dns"]
+	if servers := panelDNSServers(nc.Routes); !hasCustomDNS && len(servers) > 0 {
+		upstreams := make([]any, 0, len(servers)+1)
+		for _, server := range servers {
+			upstreams = append(upstreams, server)
+		}
+		cfg["dns"] = M{"servers": append(upstreams, "localhost"), "disableFallbackIfMatch": true}
+		if !tags["direct"] {
+			outbounds = cfg["outbounds"].([]M)
+			for _, outbound := range outbounds {
+				if tag, ok := outbound["tag"].(string); ok {
+					tags[strings.ToLower(tag)] = true
+				}
+			}
+			baseTag := "xboard-dns-direct"
+			tag := baseTag
+			for suffix := 1; tags[tag]; suffix++ {
+				tag = fmt.Sprintf("%s-%d", baseTag, suffix)
+			}
+			var domains []string
+			for _, server := range servers {
+				domains = append(domains, server["domains"].([]string)...)
+			}
+			cfg["outbounds"] = append(outbounds, M{
+				"tag": tag, "protocol": "freedom", "settings": M{"domainStrategy": "ForceIP"},
+			})
+			// Keep explicit routes and custom exits ahead of the default DNS path.
+			routing["rules"] = append(routing["rules"].([]M), M{
+				"type": "field", "domain": domains, "outboundTag": tag,
+			})
+		}
 	}
 
-	mergeCustomXray(cfg, kcfg)
 	return cfg
 }
 
@@ -672,20 +708,8 @@ func buildRouting(rules []model.RouteRule, customRouteRules []model.CustomRouteR
 	}
 
 	xrayRules = append(xrayRules, M{
-		"type": "field",
-		"ip": []string{
-			"10.0.0.0/8",
-			"100.64.0.0/10",
-			"127.0.0.0/8",
-			"169.254.0.0/16",
-			"172.16.0.0/12",
-			"192.0.0.0/24",
-			"192.168.0.0/16",
-			"198.18.0.0/15",
-			"fc00::/7",
-			"fe80::/10",
-			"::1/128",
-		},
+		"type":        "field",
+		"ip":          blockedDestinationCIDRs,
 		"outboundTag": "block",
 	})
 
@@ -734,8 +758,8 @@ func compilePanelRouteRule(rule model.RouteRule) []M {
 	return compileCustomRouteRule(model.CustomRouteRule{Match: match, Action: action})
 }
 
-func panelDNSServers(routes []model.RouteRule) []any {
-	var servers []any
+func panelDNSServers(routes []model.RouteRule) []M {
+	var servers []M
 	for _, route := range routes {
 		if route.Action != "dns" {
 			continue
@@ -756,7 +780,10 @@ func panelDNSServers(routes []model.RouteRule) []any {
 			if address == "" {
 				address = "localhost"
 			}
-			servers = append(servers, M{"address": address, "domains": domains})
+			servers = append(servers, M{
+				"address": address, "domains": domains, "skipFallback": true,
+				"unexpectedIPs": blockedDestinationCIDRs,
+			})
 		}
 	}
 	return servers

@@ -129,7 +129,7 @@ func (p *MachinePanelControlPlane) Discover(
 
 func (p *MachinePanelControlPlane) Report(payload ReportPayload) error {
 	return p.client.Report(
-		payload.ReportID, payload.Traffic, payload.Alive, payload.Online,
+		payload.ReportID, payload.ConfirmedReportID, payload.Traffic, payload.Alive, payload.Online,
 		payload.CPU, payload.Mem, payload.Swap, payload.Disk,
 		payload.Metrics,
 	)

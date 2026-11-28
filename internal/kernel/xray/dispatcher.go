@@ -77,7 +77,7 @@ type LimitDispatcher struct {
 	emailToUID     map[string]int            // email → panel user ID
 	managedInbound string
 	accounts       map[string]protocol.Account
-	activeLinks    map[string]map[*closeTrackingWriter]func()
+	activeLinks    map[string]map[*closeTrackingWriter]struct{}
 
 	// unlimitedIPs: users without device limit — sync.Map for lock-free access.
 	// Each entry is *ipCounter{ips sync.Map}.
@@ -181,39 +181,21 @@ func (d *LimitDispatcher) trackLink(ctx context.Context, link *transport.Link, e
 		common.Interrupt(link.Writer)
 		return false
 	}
-	reader := link.Reader
 	var inboundConn net.Conn
 	if inbound != nil {
 		inboundConn = inbound.Conn
 	}
-	writer := &closeTrackingWriter{Writer: link.Writer}
-	writer.onClose = func() {
-		if isTCP {
-			d.delConn(email, sourceIP)
-		}
-		d.mu.Lock()
-		if links := d.activeLinks[email]; links[writer] != nil {
-			delete(links, writer)
-			d.connCount.Add(-1)
-			if len(links) == 0 {
-				delete(d.activeLinks, email)
-			}
-		}
-		d.mu.Unlock()
+	writer := &closeTrackingWriter{
+		Writer: link.Writer, reader: link.Reader, inboundConn: inboundConn,
+		dispatcher: d, email: email, sourceIP: sourceIP, isTCP: isTCP,
 	}
 	if d.activeLinks == nil {
-		d.activeLinks = make(map[string]map[*closeTrackingWriter]func())
+		d.activeLinks = make(map[string]map[*closeTrackingWriter]struct{})
 	}
 	if d.activeLinks[email] == nil {
-		d.activeLinks[email] = make(map[*closeTrackingWriter]func())
+		d.activeLinks[email] = make(map[*closeTrackingWriter]struct{})
 	}
-	d.activeLinks[email][writer] = func() {
-		common.Interrupt(reader)
-		writer.Interrupt()
-		if inboundConn != nil {
-			_ = inboundConn.Close()
-		}
-	}
+	d.activeLinks[email][writer] = struct{}{}
 	d.connCount.Add(1)
 	link.Writer = writer
 	d.mu.Unlock()
@@ -253,13 +235,13 @@ func (d *LimitDispatcher) Close() error {
 
 func (d *LimitDispatcher) UpdateLimits(emailToUID map[string]int, deviceLimits map[string]int, accounts map[string]protocol.Account) {
 	d.mu.Lock()
-	var revoked []func()
+	var revoked []*closeTrackingWriter
 	for email, links := range d.activeLinks {
 		old, current := d.accounts[email], accounts[email]
 		if (d.emailToUID[email] != 0 && emailToUID[email] == 0) ||
 			(old != nil && current != nil && !old.Equals(current)) {
-			for _, closeLink := range links {
-				revoked = append(revoked, closeLink)
+			for link := range links {
+				revoked = append(revoked, link)
 			}
 		}
 	}
@@ -267,20 +249,20 @@ func (d *LimitDispatcher) UpdateLimits(emailToUID map[string]int, deviceLimits m
 	d.deviceLimits = deviceLimits
 	d.accounts = accounts
 	d.mu.Unlock()
-	for _, closeLink := range revoked {
-		closeLink()
+	for _, link := range revoked {
+		link.revoke()
 	}
 }
 
 func (d *LimitDispatcher) closeUser(email string) {
 	d.mu.RLock()
-	links := make([]func(), 0, len(d.activeLinks[email]))
-	for _, closeLink := range d.activeLinks[email] {
-		links = append(links, closeLink)
+	links := make([]*closeTrackingWriter, 0, len(d.activeLinks[email]))
+	for link := range d.activeLinks[email] {
+		links = append(links, link)
 	}
 	d.mu.RUnlock()
-	for _, closeLink := range links {
-		closeLink()
+	for _, link := range links {
+		link.revoke()
 	}
 }
 
@@ -360,7 +342,10 @@ func (d *LimitDispatcher) checkDeviceLimit(email, sourceIP string, isTCP bool) b
 	// Fast path: no device limit — use lock-free sync.Map.
 	if !hasLimit || limit <= 0 {
 		if isTCP {
-			v, _ := d.unlimitedIPs.LoadOrStore(email, &ipCounter{})
+			v, exists := d.unlimitedIPs.Load(email)
+			if !exists {
+				v, _ = d.unlimitedIPs.LoadOrStore(email, &ipCounter{})
+			}
 			ic := v.(*ipCounter)
 
 			// Increment IP refcount atomically.
@@ -443,20 +428,49 @@ func (d *LimitDispatcher) delConn(email, sourceIP string) {
 
 type closeTrackingWriter struct {
 	buf.Writer
-	onClose func()
-	closed  atomic.Bool
+	reader      buf.Reader
+	inboundConn net.Conn
+	dispatcher  *LimitDispatcher
+	email       string
+	sourceIP    string
+	isTCP       bool
+	closed      atomic.Bool
+}
+
+func (w *closeTrackingWriter) untrack() {
+	d := w.dispatcher
+	if !w.closed.CompareAndSwap(false, true) || d == nil {
+		return
+	}
+	if w.isTCP {
+		d.delConn(w.email, w.sourceIP)
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	links := d.activeLinks[w.email]
+	if _, exists := links[w]; exists {
+		delete(links, w)
+		d.connCount.Add(-1)
+		if len(links) == 0 {
+			delete(d.activeLinks, w.email)
+		}
+	}
+}
+
+func (w *closeTrackingWriter) revoke() {
+	common.Interrupt(w.reader)
+	w.Interrupt()
+	if w.inboundConn != nil {
+		_ = w.inboundConn.Close()
+	}
 }
 
 func (w *closeTrackingWriter) Close() error {
-	if w.closed.CompareAndSwap(false, true) {
-		w.onClose()
-	}
+	w.untrack()
 	return common.Close(w.Writer)
 }
 
 func (w *closeTrackingWriter) Interrupt() {
-	if w.closed.CompareAndSwap(false, true) {
-		w.onClose()
-	}
+	w.untrack()
 	common.Interrupt(w.Writer)
 }

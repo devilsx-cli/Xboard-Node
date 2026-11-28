@@ -61,9 +61,10 @@ type Service struct {
 	pushBackoff    apiBackoff // backoff for panel push failures
 
 	// pushMu serializes reporting and protects the unacknowledged traffic batch.
-	pushMu          sync.Mutex
-	pendingReportID string
-	pendingTraffic  map[int][2]int64
+	pushMu            sync.Mutex
+	pendingReportID   string
+	confirmedReportID string
+	pendingTraffic    map[int][2]int64
 	// pullActive prevents overlapping pull goroutines.
 	pullActive atomic.Bool
 	// pullResults delivers async pullViaAPI results back to the main goroutine.
@@ -1022,15 +1023,16 @@ func (s *Service) sendReport() error {
 	metrics["kernel_status"] = s.kernel.IsRunning()
 
 	if err := s.sink.Report(controlplane.ReportPayload{
-		ReportID: s.pendingReportID,
-		Traffic:  s.pendingTraffic,
-		Alive:    aliveIPs,
-		Online:   online,
-		CPU:      status.CPU,
-		Mem:      [2]uint64{status.MemTotal, status.MemUsed},
-		Swap:     [2]uint64{status.SwapTotal, status.SwapUsed},
-		Disk:     [2]uint64{status.DiskTotal, status.DiskUsed},
-		Metrics:  metrics,
+		ReportID:          s.pendingReportID,
+		ConfirmedReportID: s.confirmedReportID,
+		Traffic:           s.pendingTraffic,
+		Alive:             aliveIPs,
+		Online:            online,
+		CPU:               status.CPU,
+		Mem:               [2]uint64{status.MemTotal, status.MemUsed},
+		Swap:              [2]uint64{status.SwapTotal, status.SwapUsed},
+		Disk:              [2]uint64{status.DiskTotal, status.DiskUsed},
+		Metrics:           metrics,
 	}); err != nil {
 		if len(aliveIPs) > 0 {
 			s.tracker.RestoreAliveIPs(aliveIPs)
@@ -1039,6 +1041,9 @@ func (s *Service) sendReport() error {
 	}
 
 	nlog.ReportPushed(len(s.pendingTraffic), len(online))
+	if s.pendingReportID != "" {
+		s.confirmedReportID = s.pendingReportID
+	}
 	s.pendingReportID = ""
 	s.pendingTraffic = nil
 	return nil

@@ -3,6 +3,8 @@ package xray
 import (
 	"testing"
 
+	"github.com/cedar2025/xboard-node/internal/config"
+	"github.com/cedar2025/xboard-node/internal/kernel"
 	"github.com/cedar2025/xboard-node/internal/model"
 	ss2022 "github.com/xtls/xray-core/proxy/shadowsocks_2022"
 )
@@ -33,7 +35,16 @@ func TestRealityTargetAndDNSPanelRules(t *testing.T) {
 		t.Fatal("DNS rule should not route client traffic to the block outbound")
 	}
 	servers := panelDNSServers([]model.RouteRule{route})
-	if len(servers) != 1 || servers[0].(M)["address"] != "192.0.2.53" {
+	if len(servers) != 1 || servers[0]["address"] != "192.0.2.53" {
 		t.Fatalf("unexpected DNS upstreams: %v", servers)
+	}
+	cfg := buildConfig(config.KernelConfig{}, &model.NodeSpec{Protocol: "socks", Routes: []model.RouteRule{route}}, nil, kernel.TLSCert{})
+	defaultExit, dnsExit := cfg["outbounds"].([]M)[0], cfg["outbounds"].([]M)[2]
+	if defaultExit["tag"] != "direct" || defaultExit["settings"] != nil || dnsExit["settings"].(M)["domainStrategy"] != "ForceIP" {
+		t.Fatalf("unexpected direct or DNS outbound: %v %v", defaultExit, dnsExit)
+	}
+	rules := cfg["routing"].(M)["rules"].([]M)
+	if rules[0]["outboundTag"] != "block" || rules[1]["outboundTag"] != dnsExit["tag"] || rules[1]["domain"].([]string)[0] != "domain:example.test" {
+		t.Fatalf("unexpected DNS rule priority or matcher: %v", rules)
 	}
 }

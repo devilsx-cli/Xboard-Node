@@ -214,14 +214,13 @@ func TestLimitDispatcher_UnlimitedUserFastPath(t *testing.T) {
 	}
 }
 
-
 func TestLimitDispatcher_TrackLinkPreservesReader(t *testing.T) {
 	ld := newTestDispatcher()
 	email := userEmail(1)
 	ld.UpdateLimits(map[string]int{email: 1}, map[string]int{email: 1}, nil)
 
 	origReader := nopReader{}
-	origWriter := &closeTrackingWriter{Writer: buf.Discard, onClose: func() {}}
+	origWriter := &closeTrackingWriter{Writer: buf.Discard}
 	link := &transport.Link{Reader: origReader, Writer: origWriter}
 
 	ld.trackLink(context.Background(), link, email, "1.1.1.1", true)
