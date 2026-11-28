@@ -189,6 +189,16 @@ type RootConfig struct {
 }
 
 func LoadRoot(path string) (*RootConfig, error) {
+	return loadRoot(path, false)
+}
+
+// InspectRoot validates an existing YAML file for management operations. Its
+// service may obtain credentials from systemd, outside the invoking shell.
+func InspectRoot(path string) (*RootConfig, error) {
+	return loadRoot(path, true)
+}
+
+func loadRoot(path string, inspect bool) (*RootConfig, error) {
 	rc := &RootConfig{}
 
 	data, err := os.ReadFile(path)
@@ -203,7 +213,7 @@ func LoadRoot(path string) (*RootConfig, error) {
 			}
 			rc.Config = *legacy
 		}
-	} else if !os.IsNotExist(err) {
+	} else if inspect || !os.IsNotExist(err) {
 		return nil, fmt.Errorf("read config file: %w", err)
 	}
 
@@ -222,8 +232,10 @@ func LoadRoot(path string) (*RootConfig, error) {
 	// work without any extra configuration.
 	baseDir := configBaseDir(path)
 
-	rc.applyEnvOverrides()
-	rc.resolveEnvRefs()
+	if !inspect {
+		rc.applyEnvOverrides()
+		rc.resolveEnvRefs()
+	}
 
 	// Compute stable instance IDs early — they're content-based (derived from
 	// panel URL + machine/node ID), so reordering instances in the YAML doesn't
@@ -235,7 +247,7 @@ func LoadRoot(path string) (*RootConfig, error) {
 
 	rc.setDefaultsFrom(baseDir)
 
-	if err := rc.validateRoot(); err != nil {
+	if err := rc.validateRoot(inspect); err != nil {
 		return nil, fmt.Errorf("invalid config: %w", err)
 	}
 
@@ -308,15 +320,15 @@ func configBaseDir(configPath string) string {
 	return filepath.Dir(abs)
 }
 
-func (rc *RootConfig) validateRoot() error {
+func (rc *RootConfig) validateRoot(allowCredentialRef bool) error {
 	if len(rc.Instances) == 0 {
-		return rc.Config.validate()
+		return rc.Config.validateFields(allowCredentialRef)
 	}
 	seen := map[string]struct{}{}
 	for i := range rc.Instances {
 		// InstanceID is already computed by assignInstanceIDs().
 		id := rc.Instances[i].InstanceID
-		if err := rc.Instances[i].validate(); err != nil {
+		if err := rc.Instances[i].validateFields(allowCredentialRef); err != nil {
 			return fmt.Errorf("instances[%d]: %w", i, err)
 		}
 		if _, ok := seen[id]; ok {
@@ -688,6 +700,10 @@ func normalizeBaseURL(raw string) (string, string, error) {
 }
 
 func (c *Config) validate() error {
+	return c.validateFields(false)
+}
+
+func (c *Config) validateFields(allowCredentialRef bool) error {
 	if c.IsStandalone() {
 		if err := c.validateStandalone(); err != nil {
 			return err
@@ -696,7 +712,7 @@ func (c *Config) validate() error {
 		if c.Panel.URL == "" {
 			return fmt.Errorf("panel.url is required")
 		}
-		if c.Machine.Token == "" {
+		if c.Machine.Token == "" && !(allowCredentialRef && c.Machine.TokenEnv != "") {
 			return fmt.Errorf("machine.token is required")
 		}
 		if len(c.Nodes) > 0 {
@@ -706,7 +722,7 @@ func (c *Config) validate() error {
 		if c.Panel.URL == "" {
 			return fmt.Errorf("panel.url is required")
 		}
-		if c.Panel.Token == "" {
+		if c.Panel.Token == "" && !(allowCredentialRef && c.Panel.TokenEnv != "") {
 			return fmt.Errorf("panel.token is required")
 		}
 		// In multi-node mode panel.node_id is optional; validate each NodeEntry instead.

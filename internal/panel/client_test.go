@@ -161,6 +161,9 @@ func TestPushTraffic_Success(t *testing.T) {
 		if r.URL.Path != "/api/v1/server/UniProxy/push" {
 			t.Errorf("unexpected path: %s", r.URL.Path)
 		}
+		if r.URL.Query().Get("token") != "test-token" {
+			t.Error("legacy authentication is missing from the query")
+		}
 		json.NewDecoder(r.Body).Decode(&received)
 		w.WriteHeader(http.StatusOK)
 	})
@@ -176,9 +179,8 @@ func TestPushTraffic_Success(t *testing.T) {
 	if received == nil {
 		t.Fatal("server received nil payload")
 	}
-	// Verify token was injected
-	if received["token"] != "test-token" {
-		t.Errorf("token: got %v", received["token"])
+	if len(received) != len(data) || received["1"] == nil || received["2"] == nil {
+		t.Fatalf("expected only user traffic in the body, got %v", received)
 	}
 }
 
@@ -195,6 +197,34 @@ func TestPushTraffic_Empty(t *testing.T) {
 	}
 	if called {
 		t.Error("should not call server for empty traffic")
+	}
+}
+
+func TestReportFallsBackOnlyWhenLegacyEndpointsAreNeeded(t *testing.T) {
+	for _, status := range []int{http.StatusOK, http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusForbidden, http.StatusServiceUnavailable} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			legacy := make(chan struct{}, 1)
+			ts, client := newTestServer(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/v2/server/report":
+					w.WriteHeader(status)
+				case "/api/v1/server/UniProxy/push":
+					legacy <- struct{}{}
+					w.WriteHeader(http.StatusOK)
+				default:
+					http.NotFound(w, r)
+				}
+			})
+			defer ts.Close()
+			err := client.Report("batch-id", map[int][2]int64{1: {10, 20}}, nil, nil, 0, [2]uint64{}, [2]uint64{}, [2]uint64{}, nil)
+			wantFallback := status == http.StatusNotFound || status == http.StatusMethodNotAllowed
+			if (len(legacy) == 1) != wantFallback {
+				t.Fatalf("unexpected legacy requests for status %d", status)
+			}
+			if wantError := status != http.StatusOK && !wantFallback; (err != nil) != wantError {
+				t.Fatalf("unexpected result for status %d: %v", status, err)
+			}
+		})
 	}
 }
 

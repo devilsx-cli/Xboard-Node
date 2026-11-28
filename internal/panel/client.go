@@ -3,6 +3,7 @@ package panel
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -18,6 +19,8 @@ import (
 	"github.com/cedar2025/xboard-node/internal/nlog"
 	"github.com/go-viper/mapstructure/v2"
 )
+
+const legacyAPI = "/api/v1/server/UniProxy/"
 
 var (
 	trafficMapPool = sync.Pool{New: func() interface{} { return make(map[string][2]int64) }}
@@ -39,6 +42,7 @@ type Client struct {
 	configETag string
 	userETagMu sync.Mutex
 	userETag   string
+	legacyREST atomic.Bool
 
 	apiSuccess atomic.Uint64
 	apiFailure atomic.Uint64
@@ -92,6 +96,10 @@ func (c *Client) Handshake() (*HandshakeResponse, error) {
 	defer drainAndClose(resp.Body)
 
 	if resp.StatusCode != http.StatusOK {
+		if c.machineID == 0 && missingEndpoint(resp.StatusCode) {
+			c.legacyREST.Store(true)
+			return &HandshakeResponse{}, nil
+		}
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return nil, fmt.Errorf("handshake status %d: %s", resp.StatusCode, body)
 	}
@@ -100,6 +108,7 @@ func (c *Client) Handshake() (*HandshakeResponse, error) {
 	if err := json.NewDecoder(resp.Body).Decode(&hs); err != nil {
 		return nil, fmt.Errorf("decode handshake: %w", err)
 	}
+	c.legacyREST.Store(false)
 	return &hs, nil
 }
 
@@ -111,6 +120,9 @@ func (c *Client) Report(reportID string, traffic map[int][2]int64, alive map[int
 	cpu float64, mem, swap, disk [2]uint64,
 	metrics map[string]interface{},
 ) error {
+	if c.machineID == 0 && c.legacyREST.Load() {
+		return c.reportLegacy(traffic, alive, cpu, mem, swap, disk)
+	}
 	payload := make(map[string]interface{})
 
 	if len(traffic) > 0 {
@@ -170,7 +182,36 @@ func (c *Client) Report(reportID string, traffic map[int][2]int64, alive map[int
 		payload["metrics"] = metrics
 	}
 
-	return c.postJSON("/api/v2/server/report", payload)
+	err := c.postJSON("/api/v2/server/report", payload)
+	var responseError *apiStatusError
+	if c.machineID == 0 && errors.As(err, &responseError) && missingEndpoint(responseError.code) {
+		c.legacyREST.Store(true)
+		return c.reportLegacy(traffic, alive, cpu, mem, swap, disk)
+	}
+	return err
+}
+
+func missingEndpoint(status int) bool {
+	return status == http.StatusNotFound || status == http.StatusMethodNotAllowed
+}
+
+func (c *Client) reportLegacy(traffic map[int][2]int64, alive map[int][]string,
+	cpu float64, mem, swap, disk [2]uint64,
+) error {
+	if err := c.PushTraffic(traffic); err != nil {
+		return err
+	}
+	// The traffic request has already committed. Auxiliary failures must not
+	// trigger a replay because the v1 endpoint has no batch deduplication.
+	for _, err := range []error{c.PushAlive(alive), c.PushStatus(cpu, mem, swap, disk)} {
+		if err != nil {
+			var status *apiStatusError
+			if !errors.As(err, &status) || !missingEndpoint(status.code) {
+				nlog.Core().Debug("optional legacy panel report failed", "error", err)
+			}
+		}
+	}
+	return nil
 }
 
 // decodeWeakRaw decodes an interface (from JSON map) into a struct using weak type conversion.
@@ -208,7 +249,7 @@ func (c *Client) configPath() string {
 	if c.machineID > 0 {
 		return "/api/v2/server/config"
 	}
-	return "/api/v1/server/UniProxy/config"
+	return legacyAPI + "config"
 }
 
 // userPath returns the API path for user fetching.
@@ -216,7 +257,7 @@ func (c *Client) userPath() string {
 	if c.machineID > 0 {
 		return "/api/v2/server/user"
 	}
-	return "/api/v1/server/UniProxy/user"
+	return legacyAPI + "user"
 }
 
 // GetConfig fetches node configuration. Returns nil if not modified (304).
@@ -247,6 +288,9 @@ func (c *Client) GetConfig() (*NodeConfig, error) {
 	}
 
 	// Basic validation
+	if cfg.Protocol == "" && c.machineID == 0 && c.legacyREST.Load() {
+		cfg.Protocol = c.nodeType
+	}
 	if cfg.Protocol == "" {
 		return nil, fmt.Errorf("invalid config: missing protocol")
 	}
@@ -298,7 +342,7 @@ func (c *Client) PushTraffic(data map[int][2]int64) error {
 	for uid, traffic := range data {
 		payload[strconv.Itoa(uid)] = traffic
 	}
-	return c.postJSON("/api/v1/server/UniProxy/push", payload)
+	return c.postJSON(legacyAPI+"push", payload)
 }
 
 // PushAlive submits online user IPs
@@ -310,7 +354,7 @@ func (c *Client) PushAlive(data map[int][]string) error {
 	for uid, ips := range data {
 		payload[strconv.Itoa(uid)] = ips
 	}
-	return c.postJSON("/api/v1/server/UniProxy/alive", payload)
+	return c.postJSON(legacyAPI+"alive", payload)
 }
 
 // PushStatus submits system status to the panel
@@ -321,7 +365,7 @@ func (c *Client) PushStatus(cpu float64, mem, swap, disk [2]uint64) error {
 		"swap": map[string]interface{}{"total": swap[0], "used": swap[1]},
 		"disk": map[string]interface{}{"total": disk[0], "used": disk[1]},
 	}
-	return c.postJSON("/api/v1/server/UniProxy/status", payload)
+	return c.postJSON(legacyAPI+"status", payload)
 }
 
 // ResetETags clears cached ETags, forcing full responses
@@ -405,9 +449,20 @@ func (c *Client) authQuery() url.Values {
 	return q
 }
 
-// postJSON marshals a map payload (with auth fields injected) and POSTs it.
+type apiStatusError struct {
+	code int
+	body string
+}
+
+func (e *apiStatusError) Error() string {
+	return fmt.Sprintf("status %d: %s", e.code, e.body)
+}
+
+// postJSON authenticates v2 requests in the body and v1 requests in the URL.
 func (c *Client) postJSON(path string, payload map[string]interface{}) error {
-	c.injectAuth(payload)
+	if !strings.HasPrefix(path, legacyAPI) {
+		c.injectAuth(payload)
+	}
 
 	body, err := json.Marshal(payload)
 	if err != nil {
@@ -420,9 +475,9 @@ func (c *Client) postJSON(path string, payload map[string]interface{}) error {
 	}
 	defer drainAndClose(resp.Body)
 
-	if resp.StatusCode != http.StatusOK {
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("status %d: %s", resp.StatusCode, respBody)
+		return &apiStatusError{code: resp.StatusCode, body: string(respBody)}
 	}
 	c.apiSuccess.Add(1)
 	return nil
@@ -430,13 +485,14 @@ func (c *Client) postJSON(path string, payload map[string]interface{}) error {
 
 func (c *Client) doRequest(method, path string, body []byte, ifNoneMatch string) (*http.Response, error) {
 	fullURL := c.baseURL + path
+	if method == "GET" || strings.HasPrefix(path, legacyAPI) {
+		fullURL += "?" + c.authQuery().Encode()
+	}
 
 	var bodyReader io.Reader
-	if method == "GET" {
-		fullURL += "?" + c.authQuery().Encode()
-	} else if body != nil {
+	if body != nil {
 		bodyReader = bytes.NewReader(body)
-	} else {
+	} else if method != "GET" {
 		authOnly := make(map[string]interface{})
 		c.injectAuth(authOnly)
 		merged, _ := json.Marshal(authOnly)
@@ -459,6 +515,12 @@ func (c *Client) doRequest(method, path string, body []byte, ifNoneMatch string)
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		c.apiFailure.Add(1)
+		var requestErr *url.Error
+		if errors.As(err, &requestErr) {
+			// In v1 the query includes credentials. Callers already identify the
+			// endpoint, so only return the transport failure.
+			return nil, requestErr.Err
+		}
 		return nil, err
 	}
 

@@ -212,6 +212,7 @@ func printUsage() {
   xbctl instance get <id> [--output text|json]
   xbctl config init --mode node|machine --panel-url URL --token TOKEN [flags]
   xbctl config health-port [--config PATH]
+  xbctl config targets --config PATH
   xbctl service status|start|stop|restart|enable|disable|logs
   xbctl health
   xbctl bind add-node --panel-url URL --token TOKEN --node-id ID [--node-type TYPE] [--kernel singbox|xray]
@@ -303,16 +304,22 @@ func runService(args []string) error {
 	}
 	sub := args[0]
 	rest := args[1:]
+	command := func(name string, args ...string) error {
+		if os.Geteuid() == 0 {
+			return runCommand(name, args...)
+		}
+		return runCommand("sudo", append([]string{name}, args...)...)
+	}
 	switch sub {
 	case "status":
-		return runCommand("sudo", append([]string{"systemctl", "status", serviceName, "--no-pager"}, rest...)...)
+		return command("systemctl", append([]string{"status", serviceName, "--no-pager"}, rest...)...)
 	case "start", "stop", "restart", "enable", "disable":
-		return runCommand("sudo", append([]string{"systemctl", sub, serviceName}, rest...)...)
+		return command("systemctl", append([]string{sub, serviceName}, rest...)...)
 	case "logs":
 		if len(rest) == 0 {
 			rest = []string{"-f"}
 		}
-		return runCommand("sudo", append([]string{"journalctl", "-u", serviceName}, rest...)...)
+		return command("journalctl", append([]string{"-u", serviceName}, rest...)...)
 	default:
 		return fmt.Errorf("unknown service command: %s", sub)
 	}
@@ -527,6 +534,9 @@ func runUpgrade(args []string) error {
 func runUninstall(args []string) error {
 	if err := ensureRoot("uninstall"); err != nil {
 		return err
+	}
+	if fileExists(defaultMenuPath) {
+		return runCommand("bash", append([]string{defaultMenuPath, "uninstall"}, args...)...)
 	}
 
 	purge := false
@@ -1203,13 +1213,15 @@ func machineIDPtr(cfg *config.Config) *int {
 
 func runConfig(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: xbctl config <init|health-port>")
+		return errors.New("usage: xbctl config <init|health-port|targets>")
 	}
 	switch args[0] {
 	case "init":
 		return runConfigInit(args[1:])
 	case "health-port":
 		return runConfigHealthPort(args[1:])
+	case "targets":
+		return runConfigTargets(args[1:])
 	default:
 		return fmt.Errorf("unknown config command: %s", args[0])
 	}
@@ -1560,14 +1572,12 @@ func runConfigHealthPort(args []string) error {
 	if err := yaml.Unmarshal(data, root); err != nil {
 		return nil
 	}
-	// Check instances first, then legacy top-level.
+	// The runtime serves HTTP health only on the first instance's port.
 	if len(root.Instances) > 0 {
-		for _, inst := range root.Instances {
-			if inst.HealthPort > 0 {
-				fmt.Println(inst.HealthPort)
-				return nil
-			}
+		if root.Instances[0].HealthPort > 0 {
+			fmt.Println(root.Instances[0].HealthPort)
 		}
+		return nil
 	}
 	if root.Config.HealthPort > 0 {
 		fmt.Println(root.Config.HealthPort)

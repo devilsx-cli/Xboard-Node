@@ -58,6 +58,12 @@ func (p *PanelControlPlane) Initial(ctx context.Context, metricsFn func() map[st
 	if configSnapshot == nil {
 		return Bootstrap{}, fmt.Errorf("initial config is nil")
 	}
+	if bootstrap.PushInterval == 0 {
+		bootstrap.PushInterval = configSnapshot.BaseConfig.PushInterval
+	}
+	if bootstrap.PullInterval == 0 {
+		bootstrap.PullInterval = configSnapshot.BaseConfig.PullInterval
+	}
 	users, err := p.client.GetUsers()
 	if err != nil {
 		return Bootstrap{}, fmt.Errorf("initial user fetch: %w", err)

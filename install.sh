@@ -19,6 +19,8 @@ SERVICE_NAME="xboard-node.service"
 SERVICE_PATH="/etc/systemd/system/${SERVICE_NAME}"
 CLI_PATH="/usr/local/bin/xbctl"
 INSTALLER_COPY_PATH="${INSTALL_ROOT}/menu.sh"
+NODE_STATE_DIR="${INSTALL_ROOT}/node-management"
+UNIT_DIR="/etc/systemd/system"
 DEFAULT_HEALTH_PORT=65530
 DEFAULT_KERNEL="singbox"
 DEFAULT_MODE="node"
@@ -33,12 +35,14 @@ INTERACTIVE_INSTALL=0
 MODE=""
 PANEL_URL=""
 TOKEN=""
+CONFIG_NAME=""
 NODE_ID=""
 NODE_TYPE=""
 MACHINE_ID=""
 KERNEL_TYPE="${DEFAULT_KERNEL}"
 RELEASE_VERSION="${DEFAULT_RELEASE_VERSION}"
 HEALTH_PORT="${DEFAULT_HEALTH_PORT}"
+HEALTH_PORT_SET=0
 HEALTH_ENABLED=1
 RUNTIME_GOMEMLIMIT=""
 RUNTIME_GOGC=""
@@ -59,6 +63,18 @@ TMP_DIR=""
 BACKUP_PATH=""
 SERVICE_WAS_ACTIVE=0
 CLEANUP_DONE=0
+NODE_UNITS=()
+NODE_CONFIGS=()
+NODE_UNIT_FILES=()
+UPGRADE_RUNNING=()
+UPGRADE_CONFIGS=()
+UPGRADE_MUTATED=0
+EDIT_STAGED=""
+EDIT_CONFIG=""
+EDIT_BACKUP=""
+EDIT_SERVICE=""
+NEW_ROOT=""
+NEW_UNIT=""
 
 log_info()  { echo -e "${GREEN}[INFO]${NC} $1"; }
 log_warn()  { echo -e "${YELLOW}[WARN]${NC} $1"; }
@@ -70,6 +86,9 @@ cleanup_tmp() {
         return
     fi
     CLEANUP_DONE=1
+    if [ -n "$EDIT_STAGED" ]; then
+        rm -f -- "$EDIT_STAGED"
+    fi
     if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then
         rm -rf "$TMP_DIR"
     fi
@@ -108,7 +127,11 @@ restore_backup_file() {
 rollback_install() {
     log_warn "Rolling back installation"
     if [ -n "$BACKUP_PATH" ] && [ -d "$BACKUP_PATH" ]; then
-        systemctl stop "$SERVICE_NAME" >/dev/null 2>&1 || true
+        if [ "$ACTION" = "install" ]; then
+            systemctl stop "$SERVICE_NAME" >/dev/null 2>&1 || true
+        elif [ "${#UPGRADE_RUNNING[@]}" -gt 0 ]; then
+            systemctl stop "${UPGRADE_RUNNING[@]}" >/dev/null 2>&1 || true
+        fi
         restore_backup_file xboard-node "$BINARY_PATH" || return 1
         restore_backup_file xbctl "$CLI_PATH" || return 1
         if [ "$ACTION" = "install" ]; then
@@ -121,6 +144,18 @@ rollback_install() {
             restore_backup_file "$SERVICE_NAME" "$SERVICE_PATH" || return 1
             systemctl daemon-reload || return 1
         fi
+    fi
+    if [ "$ACTION" != "install" ]; then
+        local unit
+        for unit in "${UPGRADE_RUNNING[@]}"; do
+            systemctl reset-failed "$unit" >/dev/null 2>&1 || true
+        done
+        if [ "${#UPGRADE_RUNNING[@]}" -gt 0 ]; then
+            systemctl start "${UPGRADE_RUNNING[@]}" || return 1
+        fi
+        check_upgrade_health || return 1
+        log_warn "Rollback complete"
+        return 0
     fi
     load_health_port_from_config "$CONFIG_FILE"
     if [ "$SERVICE_WAS_ACTIVE" -eq 1 ]; then
@@ -139,8 +174,14 @@ on_error() {
     local exit_code=${2:-$?}
     local line_no=${1:-unknown}
     if [ "$exit_code" -ne 0 ]; then
-        log_error "Install failed at line ${line_no} (exit=${exit_code})"
-        if [ -n "$BACKUP_PATH" ]; then
+        log_error "操作失败（脚本第 ${line_no} 行，退出码 ${exit_code}）。"
+        if [ -n "$NEW_UNIT" ]; then
+            rollback_new_node || log_error '新增服务的清理未完成。'
+        fi
+        if [ -n "$EDIT_BACKUP" ]; then
+            rollback_node_edit || log_error "配置回滚失败，请从 ${EDIT_BACKUP} 恢复。"
+        fi
+        if [ -n "$BACKUP_PATH" ] && { [ "$ACTION" = install ] || [ "$UPGRADE_MUTATED" -eq 1 ]; }; then
             rollback_install || log_error "自动回滚失败，请从 ${BACKUP_PATH} 恢复。"
         fi
     fi
@@ -160,6 +201,7 @@ usage() {
   ACTIONS:
     menu         打开管理菜单（不带参数时）
     migrate      从官方一键脚本部署切换到本 fork
+    nodes        查看、新增、编辑或移除配置
     install      Install or reconcile the configured deployment
     upgrade      Update binaries using the existing configuration
     logs         Show the last 100 service log lines
@@ -184,6 +226,7 @@ usage() {
 
   OPTIONAL:
     --node-type, -T     Explicit node type for node mode
+    --name             配置显示名称，留空生成随机五位数
     --kernel, -k        singbox or xray (default: singbox)
     --version           Release tag or latest (default: dev)
     --binary            Use a local xboard-node binary path instead of downloading
@@ -208,7 +251,7 @@ parse_args() {
     local positional=()
     while [ $# -gt 0 ]; do
         case "$1" in
-            menu|migrate|install|upgrade|uninstall|status|logs|start|stop|restart|help)
+            menu|migrate|install|upgrade|nodes|node-add|node-edit|node-remove|uninstall|status|logs|start|stop|restart|help)
                 ACTION="$1"
                 shift
                 ;;
@@ -226,6 +269,10 @@ parse_args() {
                 ;;
             --token|-t)
                 TOKEN="$2"
+                shift 2
+                ;;
+            --name)
+                CONFIG_NAME="$2"
                 shift 2
                 ;;
             --node-id|-n)
@@ -258,6 +305,7 @@ parse_args() {
                 ;;
             --health-port)
                 HEALTH_PORT="$2"
+                HEALTH_PORT_SET=1
                 shift 2
                 ;;
             --gomemlimit)
@@ -412,8 +460,8 @@ validate_positive_int() {
 }
 
 validate_install_request() {
-    if [ -z "$PANEL_URL" ]; then
-        log_error "Panel URL is required"
+    if ! [[ "$PANEL_URL" =~ ^https?://[^[:space:]]+$ ]]; then
+        log_error '面板地址必须以 http:// 或 https:// 开头。'
         exit 1
     fi
     if [ -z "$TOKEN" ]; then
@@ -424,7 +472,10 @@ validate_install_request() {
         log_error "health-port must be a non-negative integer"
         exit 1
     fi
-    if [ "$HEALTH_PORT" -eq 0 ]; then
+    if [ "$HEALTH_PORT" -gt 65535 ]; then
+        log_error '健康检查端口不能大于 65535。'
+        exit 1
+    elif [ "$HEALTH_PORT" -eq 0 ]; then
         HEALTH_ENABLED=0
     fi
     case "$KERNEL_TYPE" in
@@ -574,6 +625,7 @@ stage_release_menu() {
 }
 
 render_config() {
+    local root="${1:-$INSTALL_ROOT}" cli="${2:-$TMP_DIR/xbctl}"
     local init_args=(
         config init
         --mode "$MODE"
@@ -584,16 +636,16 @@ render_config() {
         --output "$TMP_DIR/config.yml"
         --credentials-out "$TMP_DIR/credentials.env"
         --meta "$TMP_DIR/install-meta.json"
-        --install-root "$INSTALL_ROOT"
+        --install-root "$root"
     )
     if [ "$INTERACTIVE_INSTALL" -eq 0 ]; then
         init_args+=(--token "$TOKEN")
     fi
-    if [ -f "$CONFIG_FILE" ]; then
-        init_args+=(--config "$CONFIG_FILE")
+    if [ -f "$root/config.yml" ]; then
+        init_args+=(--config "$root/config.yml")
     fi
-    if [ -f "$CREDENTIALS_FILE" ]; then
-        init_args+=(--credentials-in "$CREDENTIALS_FILE")
+    if [ -f "$root/credentials.env" ]; then
+        init_args+=(--credentials-in "$root/credentials.env")
     fi
     if [ "$MODE" = "machine" ]; then
         init_args+=(--machine-id "$MACHINE_ID")
@@ -611,7 +663,7 @@ render_config() {
     fi
 
     local output
-    output=$(XBOARD_NODE_INSTALL_TOKEN="$TOKEN" "$TMP_DIR/xbctl" "${init_args[@]}") || {
+    output=$(XBOARD_NODE_INSTALL_TOKEN="$TOKEN" "$cli" "${init_args[@]}") || {
         log_error "xbctl config init failed"
         exit 1
     }
@@ -621,7 +673,8 @@ render_config() {
 }
 
 render_service() {
-    cat >"$TMP_DIR/${SERVICE_NAME}" <<EOF_UNIT
+    local unit="${1:-$SERVICE_NAME}" root="${2:-$INSTALL_ROOT}"
+    cat >"$TMP_DIR/${unit}" <<EOF_UNIT
 [Unit]
 Description=Xboard Node Backend
 Documentation=https://github.com/devilsx-cli/Xboard-Node
@@ -630,9 +683,9 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=${INSTALL_ROOT}
-EnvironmentFile=-${CREDENTIALS_FILE}
-ExecStart=${BINARY_PATH} -c ${CONFIG_FILE}
+WorkingDirectory=${root}
+EnvironmentFile=-${root}/credentials.env
+ExecStart=${BINARY_PATH} -c ${root}/config.yml
 Restart=always
 RestartSec=5
 LimitNOFILE=1048576
@@ -678,6 +731,131 @@ stop_existing_service() {
     fi
 }
 
+discover_node_units() {
+    NODE_UNITS=() NODE_CONFIGS=() NODE_UNIT_FILES=()
+    local files loaded unit details line id exec_start working fragment executable argv path arg i
+    local marker='argv[]=' part
+    local -a args
+    files=$(systemctl list-unit-files --type=service --no-legend --no-pager 'xboard-node*.service')
+    loaded=$(systemctl list-units --all --type=service --no-legend --no-pager 'xboard-node*.service')
+    while read -r unit; do
+        [[ "$unit" =~ ^xboard-node([-@][A-Za-z0-9_.-]+)?\.service$ ]] || continue
+        [ ! -f "$NODE_STATE_DIR/$unit.removed" ] || continue
+        details=$(systemctl show -p Id -p ExecStart -p WorkingDirectory -p FragmentPath "$unit")
+        id= exec_start= working= fragment=
+        while IFS= read -r line; do
+            case "$line" in
+                Id=*) id=${line#Id=} ;;
+                ExecStart=*) exec_start=${line#ExecStart=} ;;
+                WorkingDirectory=*) working=${line#WorkingDirectory=} ;;
+                FragmentPath=*) fragment=${line#FragmentPath=} ;;
+            esac
+        done <<<"$details"
+        [ "$id" = "$unit" ] || continue
+        [[ "$exec_start" =~ path=([^[:space:]\;]+) ]] || continue
+        executable=${BASH_REMATCH[1]}
+        if [ "$executable" != "$BINARY_PATH" ] && ! [ "$executable" -ef "$BINARY_PATH" ]; then
+            continue
+        fi
+        argv=${exec_start#*"$marker"}
+        [[ "$argv" != "$exec_start" ]] || return 1
+        part=${argv%% ;*}
+        read -r -a args <<<"$part"
+        path=config.yml
+        for ((i=1; i<${#args[@]}; i++)); do
+            arg=${args[i]}
+            case "$arg" in
+                -c|--c) path=${args[i+1]:-}; i=$((i + 1)) ;;
+                -c=*|--c=*) path=${arg#*=} ;;
+            esac
+        done
+        path=${path#\"}; path=${path%\"}
+        [[ "$path" = /* ]] || path="${working:-/}/$path"
+        if [ ! -f "$path" ]; then
+            log_error "无法读取 ${unit} 使用的配置，请核对 systemd 的 ExecStart。" >&2
+            return 1
+        fi
+        NODE_UNITS+=("$unit")
+        NODE_CONFIGS+=("$path")
+        NODE_UNIT_FILES+=("$fragment")
+    done < <(printf '%s\n%s\n' "$files" "$loaded" | awk '{print $1}' | sort -u)
+}
+
+config_name_taken() {
+    local name="$1" except="${2:-}" file current
+    for file in "$NODE_STATE_DIR/"*.name; do
+        [ -f "$file" ] || continue
+        [ "$file" != "$NODE_STATE_DIR/$except.name" ] || continue
+        IFS= read -r current <"$file" || continue
+        [ "$current" != "$name" ] || return 0
+    done
+    return 1
+}
+
+random_node_number() {
+    printf '%05d' "$((10000 + ((RANDOM << 15) | RANDOM) % 90000))"
+}
+
+resolve_config_name() {
+    local name="$1" except="${2:-}"
+    if [[ "$name" =~ ^[[:space:]]*$ ]]; then
+        name=$(random_node_number)
+        while config_name_taken "$name" "$except"; do name=$(random_node_number); done
+    elif [[ "$name" =~ [[:cntrl:]] ]] || [ "${#name}" -gt 64 ] || config_name_taken "$name" "$except"; then
+        log_error '配置名称重复、过长或包含控制字符。'
+        return 1
+    fi
+    CONFIG_NAME=$name
+}
+
+save_config_name() (
+    umask 077
+    mkdir -p -- "$NODE_STATE_DIR"
+    printf '%s\n' "$2" >"$NODE_STATE_DIR/$1.name"
+)
+
+register_config_names() {
+    local i unit stem
+    for i in "${!NODE_UNITS[@]}"; do
+        unit=${NODE_UNITS[i]}
+        [ ! -f "$NODE_STATE_DIR/$unit.name" ] || continue
+        stem=${NODE_CONFIGS[i]##*/}; stem=${stem%.*}
+        if [ "$stem" = config ] || config_name_taken "$stem"; then stem=; fi
+        resolve_config_name "$stem"
+        save_config_name "$unit" "$CONFIG_NAME"
+    done
+}
+
+show_node_configs() {
+    local i unit name state
+    if [ "${#NODE_UNITS[@]}" -eq 0 ]; then
+        echo '当前没有受管理的节点配置。'
+        return
+    fi
+    for i in "${!NODE_UNITS[@]}"; do
+        unit=${NODE_UNITS[i]}
+        name=${NODE_CONFIGS[i]##*/}
+        if [ -f "$NODE_STATE_DIR/$unit.name" ]; then
+            IFS= read -r name <"$NODE_STATE_DIR/$unit.name"
+        fi
+        if systemctl is-active --quiet "$unit"; then state=运行中; else state=已停止; fi
+        printf '  %s. %s [%s]\n     %s\n' "$((i + 1))" "$name" "$state" "${NODE_CONFIGS[i]}"
+    done
+}
+
+check_upgrade_health() {
+    local i unit
+    for i in "${!UPGRADE_RUNNING[@]}"; do
+        unit=${UPGRADE_RUNNING[i]}
+        load_health_port_from_config "${UPGRADE_CONFIGS[i]}"
+        if ! wait_for_health "$unit"; then
+            log_error "${unit} 健康检查失败。"
+            show_recent_logs "$unit"
+            return 1
+        fi
+    done
+}
+
 save_menu() {
     local menu_source="$0"
     if [ -f "$TMP_DIR/menu.sh" ]; then
@@ -702,7 +880,8 @@ install_staged_files() {
 }
 
 wait_for_health() {
-    if ! systemctl is-active "$SERVICE_NAME" >/dev/null 2>&1; then
+    local unit="${1:-$SERVICE_NAME}"
+    if ! systemctl is-active "$unit" >/dev/null 2>&1; then
         return 1
     fi
     if [ "$HEALTH_ENABLED" -eq 0 ]; then
@@ -711,7 +890,7 @@ wait_for_health() {
     local attempt=0
     local max_attempts=30
     while [ "$attempt" -lt "$max_attempts" ]; do
-        if ! systemctl is-active "$SERVICE_NAME" >/dev/null 2>&1; then
+        if ! systemctl is-active "$unit" >/dev/null 2>&1; then
             return 1
         fi
         if curl -fsS "http://127.0.0.1:${HEALTH_PORT}/healthz" >/dev/null 2>&1; then
@@ -725,7 +904,7 @@ wait_for_health() {
 
 show_recent_logs() {
     if command -v journalctl >/dev/null 2>&1; then
-        journalctl -u "$SERVICE_NAME" -n 30 --no-pager || true
+        journalctl -u "${1:-$SERVICE_NAME}" -n 30 --no-pager || true
     fi
 }
 
@@ -749,8 +928,12 @@ perform_install() {
             log_error "检测到节点文件。已有完整部署请选择迁移或更新。"
             exit 1
         fi
-        prompt_install
+        if ! prompt_install; then return 0; fi
     fi
+    if [ "$INTERACTIVE_INSTALL" -eq 0 ] && [ -z "$CONFIG_NAME" ] && [ -f "$NODE_STATE_DIR/$SERVICE_NAME.name" ]; then
+        IFS= read -r CONFIG_NAME <"$NODE_STATE_DIR/$SERVICE_NAME.name"
+    fi
+    resolve_config_name "$CONFIG_NAME" "$SERVICE_NAME"
     validate_install_request
     require_reconfigure_confirmation
     install_dependencies
@@ -764,6 +947,7 @@ perform_install() {
     backup_existing_state
     install_staged_files
     start_service
+    save_config_name "$SERVICE_NAME" "$CONFIG_NAME"
     save_menu
     BACKUP_PATH=""
     if [ ! -e /usr/bin/xbctl ] || [ -L /usr/bin/xbctl ]; then
@@ -781,9 +965,9 @@ perform_install() {
 }
 
 perform_upgrade() {
-    detect_current_state
-    if [ "$CURRENT_STATE" != "installed" ]; then
-        log_error "需要现有的一键脚本部署（程序、配置和 systemd 单元）。当前状态：${CURRENT_STATE}"
+    discover_node_units
+    if ! [ -x "$BINARY_PATH" ] || [ "${#NODE_UNITS[@]}" -eq 0 ]; then
+        log_error '未找到使用已安装节点程序的 systemd 服务和配置。'
         exit 1
     fi
     if [ "$ACTION" = "upgrade" ] && [ "$INTERACTIVE_INSTALL" -eq 1 ] && ! [ -f "$INSTALLER_COPY_PATH" ]; then
@@ -795,22 +979,39 @@ perform_upgrade() {
     stage_binary
     stage_xbctl
     stage_release_menu
-    load_health_port_from_config "$CONFIG_FILE" "$TMP_DIR/xbctl"
     backup_existing_state
-    stop_existing_service
+    local i unit
+    for i in "${!NODE_UNITS[@]}"; do
+        unit=${NODE_UNITS[i]}
+        # Copy each file before replacing the shared binary. The live files and
+        # systemd settings are kept at their original paths.
+        mkdir -p -- "$BACKUP_PATH/units/$unit"
+        cp -p -- "${NODE_CONFIGS[i]}" "$BACKUP_PATH/units/$unit/config.yml"
+        if [ -f "${NODE_CONFIGS[i]%/*}/credentials.env" ]; then
+            cp -p -- "${NODE_CONFIGS[i]%/*}/credentials.env" "$BACKUP_PATH/units/$unit/credentials.env"
+        fi
+        if [ -f "${NODE_UNIT_FILES[i]}" ]; then
+            cp -p -- "${NODE_UNIT_FILES[i]}" "$BACKUP_PATH/units/$unit/unit.service"
+        fi
+        if systemctl is-active --quiet "$unit"; then
+            UPGRADE_RUNNING+=("$unit")
+            UPGRADE_CONFIGS+=("${NODE_CONFIGS[i]}")
+        fi
+    done
+    UPGRADE_MUTATED=1
+    if [ "${#UPGRADE_RUNNING[@]}" -gt 0 ]; then
+        systemctl stop "${UPGRADE_RUNNING[@]}"
+    fi
     install -m 755 "$TMP_DIR/xboard-node" "$BINARY_PATH"
     install -m 755 "$TMP_DIR/xbctl" "$CLI_PATH"
-    if [ "$SERVICE_WAS_ACTIVE" -eq 1 ]; then
-        systemctl start "$SERVICE_NAME"
+    if [ "${#UPGRADE_RUNNING[@]}" -gt 0 ]; then
+        systemctl start "${UPGRADE_RUNNING[@]}"
         sleep 1
-        if ! wait_for_health; then
-            log_error "节点健康检查失败，开始恢复原二进制。"
-            show_recent_logs
-            return 1
-        fi
+        check_upgrade_health
     else
         log_info "节点原先已停止。可通过菜单启动并查看状态。"
     fi
+    register_config_names
     save_menu
     local completed_backup="$BACKUP_PATH"
     BACKUP_PATH=""
@@ -830,6 +1031,14 @@ confirm_uninstall() {
 }
 
 perform_uninstall() {
+    discover_node_units
+    local unit
+    for unit in "${NODE_UNITS[@]}"; do
+        if [ "$unit" != "$SERVICE_NAME" ]; then
+            log_error '还有附加节点在使用共享程序，请先在「增减节点」中移除。'
+            return 1
+        fi
+    done
     confirm_uninstall
     if [ -f "$SERVICE_PATH" ]; then
         systemctl stop "$SERVICE_NAME" >/dev/null 2>&1 || true
@@ -851,51 +1060,252 @@ perform_uninstall() {
 }
 
 perform_status() {
-    detect_current_state
+    discover_node_units
     echo
     echo -e "${BOLD}Xboard-Node 状态${NC}"
-    echo "  部署：${CURRENT_STATE}"
     if [ -x "$BINARY_PATH" ]; then
         "$BINARY_PATH" -v || true
+    else
+        echo '  部署：未安装'
     fi
-    if [ -f "$INSTALL_META" ]; then
-        echo "  meta:    ${INSTALL_META}"
-        if [ -x "$CLI_PATH" ]; then
-            "$CLI_PATH" list 2>/dev/null || true
-        else
-            # Simple key extraction from JSON (no Python needed)
-            local val
-            for key in config_mode version latest_instance_id instance_count updated_at; do
-                val=$(sed -n "s/.*\"${key}\": *\"\{0,1\}\([^\"]*\)\"\{0,1\}.*/\1/p" "$INSTALL_META" | head -1)
-                val="${val%,}"  # strip trailing comma from numeric JSON values
-                [ -n "$val" ] && echo "  ${key}: ${val}"
-            done
-        fi
-    fi
-    if [ -f "$SERVICE_PATH" ]; then
-        echo "  service: ${SERVICE_NAME}"
-        systemctl status "$SERVICE_NAME" --no-pager || true
-    fi
+    show_node_configs
 }
 
 prompt_install() {
     local selection
-    read -r -p '模式 [1 单节点 / 2 机器，默认 1]：' selection
-    case "$selection" in
-        1|'') MODE=node ;;
-        2) MODE=machine ;;
-        *) log_error '请选择 1 或 2。'; exit 1 ;;
-    esac
-    read -r -p '面板地址（例如 https://panel.example.com）：' PANEL_URL
+    while true; do
+        read -r -p '绑定方式 [1 单节点 / 2 机器 / 0 返回，默认 1]：' selection || return 1
+        case "$selection" in
+            1|'') MODE=node; break ;;
+            2) MODE=machine; break ;;
+            0) return 1 ;;
+            *) log_warn '请选择 1、2 或 0。' ;;
+        esac
+    done
+    read -r -p '配置名称（留空随机生成五位数）：' CONFIG_NAME || return 1
+    read -r -p '面板地址（例如 https://panel.example.com）：' PANEL_URL || return 1
     if [ "$MODE" = machine ]; then
-        read -r -p '机器 ID：' MACHINE_ID
+        read -r -p '机器 ID：' MACHINE_ID || return 1
     else
-        read -r -p '节点 ID：' NODE_ID
+        read -r -p '节点 ID：' NODE_ID || return 1
+        read -r -p '节点协议（旧面板需要时填写，例如 vless，默认自动）：' NODE_TYPE || return 1
     fi
-    read -r -p '内核 [singbox/xray，默认 singbox]：' KERNEL_TYPE
+    read -r -p '内核 [singbox/xray，默认 singbox]：' KERNEL_TYPE || return 1
     KERNEL_TYPE=${KERNEL_TYPE:-$DEFAULT_KERNEL}
-    read -r -s -p '面板下发的令牌：' TOKEN
+    read -r -s -p '面板下发的令牌：' TOKEN || return 1
     printf '\n'
+}
+
+check_config_targets() {
+    local candidate="$1" except="${2:-}" targets other target i
+    if ! targets=$("$CLI_PATH" config targets --config "$candidate"); then
+        log_error '配置无效。新版菜单需要与同版 xbctl 一起更新。'
+        return 1
+    fi
+    [ -n "$targets" ] || return 0
+    for i in "${!NODE_UNITS[@]}"; do
+        [ "${NODE_UNITS[i]}" != "$except" ] || continue
+        other=$("$CLI_PATH" config targets --config "${NODE_CONFIGS[i]}") || return 1
+        while IFS= read -r target; do
+            if grep -Fx -- "$target" <<<"$other" >/dev/null; then
+                log_error "这项面板绑定已存在于 ${NODE_CONFIGS[i]}。"
+                return 1
+            fi
+        done <<<"$targets"
+    done
+}
+
+perform_node_add() {
+    if ! [ -x "$BINARY_PATH" ] || ! [ -x "$CLI_PATH" ]; then
+        log_error '请先安装或迁移首份节点配置。'
+        return 1
+    fi
+    discover_node_units
+    register_config_names
+    if [ "$INTERACTIVE_INSTALL" -eq 1 ] && ! prompt_install; then return 0; fi
+    resolve_config_name "$CONFIG_NAME"
+    if [ "$HEALTH_PORT_SET" -eq 0 ]; then HEALTH_PORT=0; fi
+    validate_install_request
+
+    local number unit root unit_path
+    (umask 077; mkdir -p -- "$INSTALL_ROOT/nodes")
+    number=$(random_node_number)
+    # The display name never becomes a filesystem path or systemd argument.
+    while [ -e "$INSTALL_ROOT/nodes/$number" ] || [ -e "$UNIT_DIR/xboard-node-$number.service" ] ||
+        systemctl cat "xboard-node-$number.service" >/dev/null 2>&1; do
+        number=$(random_node_number)
+    done
+    unit=xboard-node-$number.service
+    root=$INSTALL_ROOT/nodes/$number
+    unit_path=$UNIT_DIR/$unit
+    TMP_DIR=$(mktemp -d)
+    render_config "$root" "$CLI_PATH"
+    check_config_targets "$TMP_DIR/config.yml"
+    render_service "$unit" "$root"
+
+    (umask 077; mkdir -- "$root")
+    NEW_ROOT=$root NEW_UNIT=$unit
+    if ! install -m 600 "$TMP_DIR/config.yml" "$TMP_DIR/credentials.env" "$root/" ||
+        ! install -m 644 "$TMP_DIR/$unit" "$unit_path" ||
+        ! systemctl daemon-reload || ! systemctl enable --now "$unit" ||
+        ! sleep 1 || ! wait_for_health "$unit" || ! save_config_name "$unit" "$CONFIG_NAME"; then
+        log_error "${CONFIG_NAME} 启动失败，正在撤销新增服务。"
+        show_recent_logs "$unit"
+        return 1
+    fi
+    NEW_UNIT="" NEW_ROOT=""
+    log_info "已新增并启动 ${CONFIG_NAME}。"
+}
+
+rollback_new_node() {
+    systemctl disable --now "$NEW_UNIT" >/dev/null 2>&1 || true
+    rm -f -- "$UNIT_DIR/$NEW_UNIT" "$NEW_ROOT/config.yml" "$NEW_ROOT/credentials.env" \
+        "$NODE_STATE_DIR/$NEW_UNIT.name" || return 1
+    rmdir -- "$NEW_ROOT" 2>/dev/null || true
+    systemctl daemon-reload || return 1
+    return 0
+}
+
+select_node_config() {
+    show_node_configs
+    [ "${#NODE_UNITS[@]}" -gt 0 ] || return 1
+    local selection
+    while read -r -p '输入配置编号，0 返回：' selection; do
+        [ "$selection" != 0 ] || return 1
+        if [[ "$selection" =~ ^[1-9][0-9]{0,5}$ ]] && [ "$selection" -le "${#NODE_UNITS[@]}" ]; then
+            SELECTED_NODE=$((selection - 1))
+            return 0
+        fi
+        log_warn '请输入列表中的编号。'
+    done
+    return 1
+}
+
+perform_node_edit() {
+    discover_node_units
+    register_config_names
+    select_node_config || return 0
+    local unit=${NODE_UNITS[SELECTED_NODE]} config=${NODE_CONFIGS[SELECTED_NODE]}
+    local i backup active=0
+    local -a editor
+    for i in "${!NODE_UNITS[@]}"; do
+        if [ "$i" -ne "$SELECTED_NODE" ] && [ "${NODE_CONFIGS[i]}" -ef "$config" ]; then
+            log_error '这份配置由多个服务共享。请先为各服务分开配置文件。'
+            return 1
+        fi
+    done
+    config=$(realpath -e -- "$config")
+    (umask 077; mkdir -p -- "$BACKUP_DIR")
+    EDIT_STAGED=$(mktemp "${config%/*}/.xboard-node-edit.XXXXXX")
+    cp -- "$config" "$EDIT_STAGED"
+    read -r -a editor <<<"${VISUAL:-${EDITOR:-vi}}"
+    if ! "${editor[@]}" "$EDIT_STAGED"; then
+        log_warn '已取消编辑，原配置仍在使用。'
+        return 0
+    fi
+    if cmp -s -- "$config" "$EDIT_STAGED"; then
+        log_info '配置没有变化。'
+        return 0
+    fi
+    check_config_targets "$EDIT_STAGED" "$unit"
+    backup=$(mktemp "$BACKUP_DIR/node-config.XXXXXX")
+    cp -- "$config" "$backup"
+    chmod --reference="$config" -- "$EDIT_STAGED"
+    chown --reference="$config" -- "$EDIT_STAGED"
+    if systemctl is-active --quiet "$unit"; then active=1; EDIT_SERVICE=$unit; fi
+    EDIT_CONFIG=$config EDIT_BACKUP=$backup
+    mv -f -- "$EDIT_STAGED" "$config"
+    if [ "$active" -eq 1 ]; then
+        load_health_port_from_config "$config"
+        if ! systemctl restart "$unit" || ! sleep 1 || ! wait_for_health "$unit"; then
+            log_error '新配置启动失败，正在恢复备份。'
+            show_recent_logs "$unit"
+            return 1
+        fi
+    fi
+    EDIT_BACKUP=""
+    log_info "配置已保存，原配置备份位于 ${backup}。"
+}
+
+rollback_node_edit() {
+    if [ -n "$EDIT_STAGED" ]; then rm -f -- "$EDIT_STAGED" || return 1; fi
+    EDIT_STAGED=$(mktemp "${EDIT_CONFIG%/*}/.xboard-node-edit.XXXXXX") || return 1
+    cp -- "$EDIT_BACKUP" "$EDIT_STAGED" || return 1
+    chmod --reference="$EDIT_CONFIG" -- "$EDIT_STAGED" || return 1
+    chown --reference="$EDIT_CONFIG" -- "$EDIT_STAGED" || return 1
+    mv -f -- "$EDIT_STAGED" "$EDIT_CONFIG" || return 1
+    if [ -n "$EDIT_SERVICE" ]; then systemctl restart "$EDIT_SERVICE" || return 1; fi
+    return 0
+}
+
+perform_node_remove() {
+    discover_node_units
+    register_config_names
+    select_node_config || return 0
+    local unit=${NODE_UNITS[SELECTED_NODE]} answer name
+    IFS= read -r name <"$NODE_STATE_DIR/$unit.name"
+    read -r -p "停止并移除「${name}」？配置和证书会保留 [y/N]：" answer || return 0
+    [[ "$answer" =~ ^[yY]$ ]] || return 0
+    if systemctl is-enabled --quiet "$unit"; then
+        systemctl disable --now "$unit"
+    else
+        systemctl stop "$unit"
+    fi
+    (umask 077; : >"$NODE_STATE_DIR/$unit.removed")
+    log_info "已移除 ${name}。"
+}
+
+perform_nodes_menu() {
+    local selection action
+    while true; do
+        discover_node_units
+        printf '\n%b增减节点%b\n' "$CYAN$BOLD" "$NC"
+        show_node_configs
+        printf '\n  1. 新增配置\n  2. 编辑配置\n  3. 移除配置\n  0. 返回主菜单\n'
+        read -r -p '请选择 [0–3]：' selection || return 0
+        case "$selection" in
+            1) action=node-add ;;
+            2) action=node-edit ;;
+            3) action=node-remove ;;
+            0) return 0 ;;
+            *) log_warn '请输入菜单编号。'; continue ;;
+        esac
+        if ! "$BASH" "$0" "$action" --interactive; then
+            log_warn '操作失败，请检查上方输出。'
+        fi
+    done
+}
+
+perform_service_action() {
+    discover_node_units
+    if [ "${#NODE_UNITS[@]}" -eq 0 ]; then
+        log_warn '当前没有受管理的节点配置。'
+        return 0
+    fi
+    local unit selection
+    local -a selected=("${NODE_UNITS[@]}") log_args=()
+    if [ "$INTERACTIVE_INSTALL" -eq 1 ] && [ "${#NODE_UNITS[@]}" -gt 1 ]; then
+        show_node_configs
+        while true; do
+            read -r -p '输入配置编号，A 全部，0 返回 [默认 A]：' selection || return 0
+            case "$selection" in
+                0) return 0 ;;
+                ''|a|A) break ;;
+            esac
+            if [[ "$selection" =~ ^[1-9][0-9]{0,5}$ ]] && [ "$selection" -le "${#NODE_UNITS[@]}" ]; then
+                selected=("${NODE_UNITS[selection-1]}")
+                break
+            fi
+            log_warn '请输入列表中的编号。'
+        done
+    fi
+    if [ "$ACTION" = logs ]; then
+        for unit in "${selected[@]}"; do log_args+=(-u "$unit"); done
+        journalctl "${log_args[@]}" -n 100 --no-pager
+    else
+        systemctl "$ACTION" "${selected[@]}"
+        log_info '服务操作已完成。'
+    fi
 }
 
 perform_menu() {
@@ -903,17 +1313,15 @@ perform_menu() {
         log_error '请先下载脚本到本地，再用 bash 运行。'
         exit 1
     fi
-    local selection action
+    local selection action unit running
     while true; do
-        detect_current_state
+        discover_node_units
+        running=0
+        for unit in "${NODE_UNITS[@]}"; do
+            if systemctl is-active --quiet "$unit"; then running=$((running + 1)); fi
+        done
         printf '\n%bXboard-Node 后端管理%b\n' "$CYAN$BOLD" "$NC"
-        if [ "$CURRENT_STATE" = "fresh" ]; then
-            printf '服务状态  %b未安装%b\n' "$YELLOW" "$NC"
-        elif systemctl is-active --quiet "$SERVICE_NAME"; then
-            printf '服务状态  %b运行中%b\n' "$GREEN" "$NC"
-        else
-            printf '服务状态  %b未运行%b\n' "$YELLOW" "$NC"
-        fi
+        printf '配置 %s  ·  运行中 %s\n' "${#NODE_UNITS[@]}" "$running"
         cat <<'MENU'
 ────────────────────────────────
   1. 安装
@@ -925,10 +1333,11 @@ perform_menu() {
   6. 重启
   7. 查看状态
   8. 查看运行日志
+  9. 增减节点
 ────────────────────────────────
   0. 退出
 MENU
-        read -r -p '请选择 [0–8]：' selection || return 0
+        read -r -p '请选择 [0–9]：' selection || return 0
         case "$selection" in
             1) action=install ;;
             2) action=upgrade ;;
@@ -938,6 +1347,7 @@ MENU
             6) action=restart ;;
             7) action=status ;;
             8) action=logs ;;
+            9) action=nodes ;;
             0) return 0 ;;
             *) log_warn '请输入菜单编号。'; continue ;;
         esac
@@ -964,7 +1374,7 @@ main() {
             ;;
         logs)
             ensure_systemd
-            journalctl -u "$SERVICE_NAME" -n 100 --no-pager
+            perform_service_action
             exit 0
             ;;
     esac
@@ -973,6 +1383,10 @@ main() {
     ensure_systemd
     if [ "$ACTION" = "menu" ]; then
         perform_menu
+        return
+    fi
+    if [ "$ACTION" = "nodes" ]; then
+        perform_nodes_menu
         return
     fi
 
@@ -992,9 +1406,11 @@ main() {
             detect_arch
             perform_upgrade
             ;;
+        node-add) perform_node_add ;;
+        node-edit) perform_node_edit ;;
+        node-remove) perform_node_remove ;;
         start|stop|restart)
-            systemctl "$ACTION" "$SERVICE_NAME"
-            log_info '服务操作已完成。'
+            perform_service_action
             ;;
         uninstall)
             perform_uninstall
