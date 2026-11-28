@@ -733,6 +733,7 @@ stop_existing_service() {
 
 discover_node_units() {
     NODE_UNITS=() NODE_CONFIGS=() NODE_UNIT_FILES=()
+    local scope="${1:-managed}"
     local files loaded unit details line id exec_start working fragment executable argv path arg i
     local marker='argv[]=' part
     local -a args
@@ -740,7 +741,9 @@ discover_node_units() {
     loaded=$(systemctl list-units --all --type=service --no-legend --no-pager 'xboard-node*.service')
     while read -r unit; do
         [[ "$unit" =~ ^xboard-node([-@][A-Za-z0-9_.-]+)?\.service$ ]] || continue
-        [ ! -f "$NODE_STATE_DIR/$unit.removed" ] || continue
+        if [ "$scope" != uninstall ] && [ -f "$NODE_STATE_DIR/$unit.removed" ]; then
+            continue
+        fi
         details=$(systemctl show -p Id -p ExecStart -p WorkingDirectory -p FragmentPath "$unit")
         id= exec_start= working= fragment=
         while IFS= read -r line; do
@@ -771,7 +774,7 @@ discover_node_units() {
         done
         path=${path#\"}; path=${path%\"}
         [[ "$path" = /* ]] || path="${working:-/}/$path"
-        if [ ! -f "$path" ]; then
+        if [ "$scope" != uninstall ] && [ ! -f "$path" ]; then
             log_error "无法读取 ${unit} 使用的配置，请核对 systemd 的 ExecStart。" >&2
             return 1
         fi
@@ -1020,43 +1023,57 @@ perform_upgrade() {
 
 confirm_uninstall() {
     if [ "$YES" -eq 1 ]; then
-        return
+        return 0
     fi
-    echo
-    read -r -p "Proceed with uninstall? [y/N]: " answer
-    if ! [[ "$answer" =~ ^[Yy]$ ]]; then
-        log_warn "Uninstall cancelled"
-        exit 0
+    local answer
+    printf '将卸载本机的 Xboard-Node，并停止此菜单检测到的 %s 个节点服务。\n' "${#NODE_UNITS[@]}"
+    if [ "$PURGE" -eq 1 ]; then
+        printf '同时清除 %s 中的配置、凭证、证书和备份。\n' "$INSTALL_ROOT"
+    else
+        printf '配置、凭证、证书和备份保留在 %s。\n' "$INSTALL_ROOT"
     fi
+    read -r -p '确认卸载 [y/N]：' answer || return 1
+    [[ "$answer" =~ ^[Yy]$ ]]
 }
 
 perform_uninstall() {
-    discover_node_units
-    local unit
+    discover_node_units uninstall
+    if ! confirm_uninstall; then
+        log_info '已取消卸载。'
+        return 0
+    fi
+
+    local unit state i cli_link=/usr/bin/xbctl
+    # Stop all services before removing the shared executable, including units
+    # previously removed from the menu that still have an installed unit file.
+    if [ "${#NODE_UNITS[@]}" -gt 0 ]; then
+        systemctl stop "${NODE_UNITS[@]}"
+    fi
     for unit in "${NODE_UNITS[@]}"; do
-        if [ "$unit" != "$SERVICE_NAME" ]; then
-            log_error '还有附加节点在使用共享程序，请先在「增减节点」中移除。'
-            return 1
+        state=$(systemctl is-enabled "$unit" 2>/dev/null || true)
+        case "$state" in
+            enabled|enabled-runtime|linked|linked-runtime) systemctl disable "$unit" ;;
+        esac
+    done
+    for i in "${!NODE_UNITS[@]}"; do
+        unit=${NODE_UNITS[i]}
+        if [ "${NODE_UNIT_FILES[i]}" = "$UNIT_DIR/$unit" ]; then
+            rm -f -- "$UNIT_DIR/$unit"
         fi
     done
-    confirm_uninstall
-    if [ -f "$SERVICE_PATH" ]; then
-        systemctl stop "$SERVICE_NAME" >/dev/null 2>&1 || true
-        systemctl disable "$SERVICE_NAME" >/dev/null 2>&1 || true
-        rm -f "$SERVICE_PATH"
-        systemctl daemon-reload || true
+    if [ "${#NODE_UNITS[@]}" -gt 0 ]; then
+        systemctl daemon-reload
     fi
-    rm -f "$BINARY_PATH"
-    rm -f "$CLI_PATH"
-    rm -f /usr/bin/xbctl 2>/dev/null || true
+    if [ -L "$cli_link" ] && [ "$(readlink -f -- "$cli_link")" = "$CLI_PATH" ]; then
+        rm -f -- "$cli_link"
+    fi
+    rm -f -- "$BINARY_PATH" "$CLI_PATH"
     if [ "$PURGE" -eq 1 ]; then
-        rm -rf "$INSTALL_ROOT"
-        log_info "Removed ${INSTALL_ROOT}"
+        rm -rf -- "$INSTALL_ROOT"
     else
-        rm -f "$INSTALL_META"
-        log_info "Config preserved under ${INSTALL_ROOT}"
+        rm -f -- "$INSTALL_META"
     fi
-    log_info "Uninstall complete"
+    log_info '卸载完成。'
 }
 
 perform_status() {
@@ -1255,24 +1272,47 @@ perform_node_remove() {
     log_info "已移除 ${name}。"
 }
 
+menu_has_screen() {
+    [[ -t 0 && -t 1 && "${TERM:-dumb}" != dumb ]]
+}
+
+redraw_menu_screen() {
+    if menu_has_screen; then
+        # Return to the top and clear the visible screen only. Keep scrollback.
+        printf '\033[H\033[2J'
+    fi
+}
+
+run_menu_action() {
+    redraw_menu_screen
+    if ! "$BASH" "$0" "$1" --interactive; then
+        log_warn '操作失败，请检查上方输出。'
+    fi
+    if menu_has_screen; then
+        printf '\n'
+        read -r -p '按回车返回菜单…' || return 1
+    fi
+}
+
 perform_nodes_menu() {
-    local selection action
+    local selection action invalid=0
     while true; do
+        redraw_menu_screen
         discover_node_units
         printf '\n%b增减节点%b\n' "$CYAN$BOLD" "$NC"
         show_node_configs
         printf '\n  1. 新增配置\n  2. 编辑配置\n  3. 移除配置\n  0. 返回主菜单\n'
+        if [ "$invalid" -eq 1 ]; then log_warn '请输入菜单编号。'; fi
+        invalid=0
         read -r -p '请选择 [0–3]：' selection || return 0
         case "$selection" in
             1) action=node-add ;;
             2) action=node-edit ;;
             3) action=node-remove ;;
             0) return 0 ;;
-            *) log_warn '请输入菜单编号。'; continue ;;
+            *) invalid=1; continue ;;
         esac
-        if ! "$BASH" "$0" "$action" --interactive; then
-            log_warn '操作失败，请检查上方输出。'
-        fi
+        run_menu_action "$action" || return 0
     done
 }
 
@@ -1313,8 +1353,9 @@ perform_menu() {
         log_error '请先下载脚本到本地，再用 bash 运行。'
         exit 1
     fi
-    local selection action unit running
+    local selection action unit running invalid=0
     while true; do
+        redraw_menu_screen
         discover_node_units
         running=0
         for unit in "${NODE_UNITS[@]}"; do
@@ -1334,10 +1375,13 @@ perform_menu() {
   7. 查看状态
   8. 查看运行日志
   9. 增减节点
+ 10. 卸载
 ────────────────────────────────
   0. 退出
 MENU
-        read -r -p '请选择 [0–9]：' selection || return 0
+        if [ "$invalid" -eq 1 ]; then log_warn '请输入菜单编号。'; fi
+        invalid=0
+        read -r -p '请选择 [0–10]：' selection || return 0
         case "$selection" in
             1) action=install ;;
             2) action=upgrade ;;
@@ -1347,13 +1391,12 @@ MENU
             6) action=restart ;;
             7) action=status ;;
             8) action=logs ;;
-            9) action=nodes ;;
+            9) perform_nodes_menu; continue ;;
+            10) action=uninstall ;;
             0) return 0 ;;
-            *) log_warn '请输入菜单编号。'; continue ;;
+            *) invalid=1; continue ;;
         esac
-        if ! "$BASH" "$0" "$action" --interactive; then
-            log_warn '操作失败，请检查上方输出。'
-        fi
+        run_menu_action "$action" || return 0
     done
 }
 

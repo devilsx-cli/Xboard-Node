@@ -11,7 +11,7 @@ curl -fsSL https://raw.githubusercontent.com/devilsx-cli/Xboard-Node/dev/install
   bash xboard-node-install.sh
 ```
 
-- **已有官方一键脚本部署**选 **3 迁移官方 Xboard-Node**。脚本备份每个配置，原地更换共享程序。原有 `instances:`、`nodes:` 配置和使用同一程序的 `xboard-node*.service` 单元均可保留。原先在运行的服务会短暂重启。
+- **已有官方一键脚本部署**选 **3 迁移官方 Xboard-Node**。脚本备份每个配置并原地更换共享程序。原有单文件里的 `instances:` 或 `nodes:` 作为一份配置保留，由原 systemd 服务加载。使用同一程序的多个 `xboard-node*.service` 单元也会保留各自的配置。原先在运行的服务会短暂重启。
 - **全新节点**选 **1 安装**，填写首份配置的名称、面板地址、节点或机器 ID 和令牌。名称留空会生成随机五位数，令牌输入时不回显。内核默认 `singbox`，可选择 `xray`。
 
 迁移或安装完成后，在面板确认节点在线，并测试客户端连接和流量上报。脚本默认使用本 fork [Releases 的 `dev` 预发布](https://github.com/devilsx-cli/Xboard-Node/releases/tag/dev)。
@@ -19,6 +19,8 @@ curl -fsSL https://raw.githubusercontent.com/devilsx-cli/Xboard-Node/dev/install
 ## 日常管理
 
 用 `xbctl menu` 打开菜单。**9 增减节点**按名称显示配置和状态，可新增、编辑或移除。新增配置使用独立的 systemd 服务，编辑用 `VISUAL`、`EDITOR` 或系统的 `vi`。移除会停用所选服务并保留配置和证书。存在多份配置时，启动、停止、重启和日志可按编号选择一份或全部。
+
+终端中操作结束后，按回车回到原位刷新的菜单。**10 卸载**在确认后停止节点服务并卸载程序，保留配置、凭证、证书和备份。需要同时清理安装目录时，可使用 `xbctl uninstall --purge`。
 
 旧面板使用 **单节点**方式绑定。若面板不支持 V2 握手或上报，新节点会使用旧 UniProxy 接口轮询、上报流量。旧面板仍按各自的轮询周期更新用户，批次去重需要支持该接口的新版面板。机器模式需要面板提供机器管理 API。
 
