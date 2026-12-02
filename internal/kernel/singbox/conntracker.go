@@ -4,7 +4,8 @@ import (
 	"context"
 	"io"
 	"net"
-	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -91,17 +92,17 @@ func releaseIPSnapshot(m map[string]struct{}) {
 }
 
 // aliveIPList returns the set of alive IPs as a boolean map (for reporting).
-func (u *userStats) aliveIPList() map[string]bool {
-	u.mu.Lock()
-	defer u.mu.Unlock()
+func (u *userStats) aliveIPList() (map[string]bool, int) {
+	u.mu.RLock()
+	defer u.mu.RUnlock()
 	if len(u.ips) == 0 {
-		return nil
+		return nil, u.connCount
 	}
 	result := make(map[string]bool, len(u.ips))
 	for ip := range u.ips {
 		result[ip] = true
 	}
-	return result
+	return result, u.connCount
 }
 
 // ─── ConnTracker ────────────────────────────────────────────────────────────
@@ -121,10 +122,12 @@ type ConnTracker struct {
 	users             map[int]*userStats
 	uuidMap           map[string]int
 	managedInbound    string
-	connMap           map[string]connectionRef
-	connectionsByUUID map[string]map[string]struct{}
+	connMap           map[uint64]connectionRef
+	connectionsByUUID map[string]map[uint64]struct{}
 
-	idCounter atomic.Int64
+	idCounter atomic.Uint64
+	// Size periodic snapshots for users with recorded traffic.
+	lastTrafficSize atomic.Int64
 
 	// speedLimitFunc resolves a user UUID to a *rate.Limiter.
 	speedLimitFunc atomic.Pointer[func(uuid string) *rate.Limiter]
@@ -148,8 +151,8 @@ func NewConnTracker(_ int) *ConnTracker {
 	return &ConnTracker{
 		users:             make(map[int]*userStats),
 		uuidMap:           make(map[string]int),
-		connMap:           make(map[string]connectionRef),
-		connectionsByUUID: make(map[string]map[string]struct{}),
+		connMap:           make(map[uint64]connectionRef),
+		connectionsByUUID: make(map[string]map[uint64]struct{}),
 		globalDevices:     make(map[int]map[string]bool),
 	}
 }
@@ -242,7 +245,7 @@ func (t *ConnTracker) RoutedConnection(
 		}
 	}
 
-	connID := t.nextID()
+	connID := t.idCounter.Add(1)
 
 	var lim *rate.Limiter
 	if slf := t.speedLimitFunc.Load(); slf != nil {
@@ -253,13 +256,12 @@ func (t *ConnTracker) RoutedConnection(
 		Conn:     conn,
 		tracker:  t,
 		us:       us,
-		userID:   uid,
 		connID:   connID,
 		sourceIP: sourceIP,
 		limiter:  lim,
 		ctx:      ctx,
 	}
-	if !t.registerConnection(metadata, uid, us, connID, tracked) {
+	if !t.registerConnection(uuid, metadata.Inbound, sourceIP, uid, us, connID, tracked) {
 		_ = conn.Close()
 		return conn
 	}
@@ -292,7 +294,7 @@ func (t *ConnTracker) RoutedPacketConnection(
 		}
 	}
 
-	connID := t.nextID()
+	connID := t.idCounter.Add(1)
 
 	var lim *rate.Limiter
 	if slf := t.speedLimitFunc.Load(); slf != nil {
@@ -303,31 +305,29 @@ func (t *ConnTracker) RoutedPacketConnection(
 		PacketConn: conn,
 		tracker:    t,
 		us:         us,
-		userID:     uid,
 		connID:     connID,
 		sourceIP:   sourceIP,
 		limiter:    lim,
 		ctx:        ctx,
 	}
-	if !t.registerConnection(metadata, uid, us, connID, tracked) {
+	if !t.registerConnection(uuid, metadata.Inbound, sourceIP, uid, us, connID, tracked) {
 		_ = conn.Close()
 		return conn
 	}
 	return tracked
 }
 
-func (t *ConnTracker) registerConnection(metadata adapter.InboundContext, uid int, stats *userStats, id string, conn io.Closer) bool {
+func (t *ConnTracker) registerConnection(uuid, inbound, sourceIP string, uid int, stats *userStats, id uint64, conn io.Closer) bool {
 	t.usersMu.Lock()
 	defer t.usersMu.Unlock()
-	uuid := metadata.User
-	if uid != t.uuidMap[uuid] || (uid == 0 && uuid != "" && t.managedInbound != "" && metadata.Inbound == t.managedInbound) {
+	if uid != t.uuidMap[uuid] || (uid == 0 && uuid != "" && t.managedInbound != "" && inbound == t.managedInbound) {
 		return false
 	}
 	if stats != nil {
-		stats.addConn(metadata.Source.Addr.String())
+		stats.addConn(sourceIP)
 		ids := t.connectionsByUUID[uuid]
 		if ids == nil {
-			ids = make(map[string]struct{})
+			ids = make(map[uint64]struct{})
 			t.connectionsByUUID[uuid] = ids
 		}
 		ids[id] = struct{}{}
@@ -344,98 +344,41 @@ func (t *ConnTracker) checkDeviceGate(us *userStats, userID int, sourceIP string
 	}
 
 	us.mu.RLock()
-	localIPs := make(map[string]bool, len(us.ips))
-	for ip := range us.ips {
-		localIPs[ip] = true
-	}
-	localCount := len(us.ips)
-	us.mu.RUnlock()
-
-	// Already known locally
-	if localIPs[sourceIP] {
+	defer us.mu.RUnlock()
+	if us.ips[sourceIP] > 0 {
 		return false
 	}
 
-	// Check global state freshness
+	// Global IP sets are immutable after publication.
 	t.globalMu.RLock()
-	globalStale := time.Since(t.globalLastUpdate) > 60*time.Second
-	globalIPs := t.globalDevices[userID]
+	var globalIPs map[string]bool
+	if time.Since(t.globalLastUpdate) <= 60*time.Second {
+		globalIPs = t.globalDevices[userID]
+	}
 	t.globalMu.RUnlock()
+	if globalIPs[sourceIP] || len(us.ips)+len(globalIPs) < limit {
+		return false
+	}
 
-	// Stale or missing global state → local-only check
-	if globalStale || globalIPs == nil {
-		if localCount < limit {
-			return false
-		}
-		ipList := make([]string, 0, localCount+1)
-		for ip := range localIPs {
-			ipList = append(ipList, ip)
-		}
-		ipList = append(ipList, sourceIP)
-		sort.Strings(ipList)
-		for i := 0; i < limit && i < len(ipList); i++ {
-			if ipList[i] == sourceIP {
-				return false
+	// A new IP wins a slot if fewer than limit distinct IPs sort before it.
+	earlier := 0
+	for ip := range us.ips {
+		if ip < sourceIP {
+			earlier++
+			if earlier == limit {
+				return true
 			}
 		}
-		nlog.Core().Debug("device limit: local over limit, rejecting",
-			"userID", userID, "ip", sourceIP, "localIPs", localCount, "limit", limit)
-		return true
-	}
-
-	// Known globally (from other node)
-	if globalIPs[sourceIP] {
-		return false
-	}
-
-	// Merge local + global
-	allIPs := make(map[string]bool)
-	for ip := range localIPs {
-		allIPs[ip] = true
 	}
 	for ip := range globalIPs {
-		allIPs[ip] = true
-	}
-
-	if len(allIPs) < limit {
-		return false
-	}
-
-	// Over limit → lexicographic selection
-	ipList := make([]string, 0, len(allIPs)+1)
-	for ip := range allIPs {
-		ipList = append(ipList, ip)
-	}
-	ipList = append(ipList, sourceIP)
-	sort.Strings(ipList)
-
-	for i := 0; i < limit && i < len(ipList); i++ {
-		if ipList[i] == sourceIP {
-			return false
+		if ip < sourceIP && us.ips[ip] == 0 {
+			earlier++
+			if earlier == limit {
+				return true
+			}
 		}
 	}
-	nlog.Core().Debug("device limit: total over limit, rejecting",
-		"userID", userID, "ip", sourceIP, "totalIPs", len(allIPs), "limit", limit)
-	return true
-}
-
-func (t *ConnTracker) nextID() string {
-	return "sb-" + formatInt36(t.idCounter.Add(1))
-}
-
-func formatInt36(n int64) string {
-	const digits = "0123456789abcdefghijklmnopqrstuvwxyz"
-	if n == 0 {
-		return "0"
-	}
-	var buf [13]byte
-	i := len(buf)
-	for n > 0 {
-		i--
-		buf[i] = digits[n%36]
-		n /= 36
-	}
-	return string(buf[i:])
+	return false
 }
 
 // ─── Public API ─────────────────────────────────────────────────────────────
@@ -444,8 +387,8 @@ func formatInt36(n int64) string {
 // This is O(users), not O(connections).
 func (t *ConnTracker) GetUserTraffic() (traffic map[int][2]int64, aliveIPs map[int]map[string]bool, connCount int) {
 	t.usersMu.RLock()
-	traffic = make(map[int][2]int64, len(t.users))
-	aliveIPs = make(map[int]map[string]bool, len(t.users))
+	traffic = make(map[int][2]int64, int(t.lastTrafficSize.Load()))
+	aliveIPs = make(map[int]map[string]bool, len(t.connectionsByUUID))
 	for uid, us := range t.users {
 		up := us.upload.Load()
 		down := us.download.Load()
@@ -453,21 +396,28 @@ func (t *ConnTracker) GetUserTraffic() (traffic map[int][2]int64, aliveIPs map[i
 			traffic[uid] = [2]int64{up, down}
 		}
 
-		ips := us.aliveIPList()
+		ips, count := us.aliveIPList()
 		if ips != nil {
 			aliveIPs[uid] = ips
 		}
 
-		us.mu.Lock()
-		connCount += us.connCount
-		us.mu.Unlock()
+		connCount += count
 	}
 	t.usersMu.RUnlock()
+	t.lastTrafficSize.Store(int64(len(traffic)))
 	return
 }
 
 // CloseByID force-closes a connection by its ID.
-func (t *ConnTracker) CloseByID(id string) bool {
+func (t *ConnTracker) CloseByID(externalID string) bool {
+	digits, ok := strings.CutPrefix(externalID, "sb-")
+	if !ok || len(digits) == 0 || len(digits) > 13 {
+		return false
+	}
+	id, err := strconv.ParseUint(digits, 36, 64)
+	if err != nil || id == 0 || strconv.FormatUint(id, 36) != digits {
+		return false
+	}
 	t.usersMu.RLock()
 	ref, ok := t.connMap[id]
 	t.usersMu.RUnlock()
@@ -510,7 +460,7 @@ func (t *ConnTracker) ActiveCount() int {
 }
 
 // removeConnRef removes the connection reference from connMap on close.
-func (t *ConnTracker) removeConnRef(connID string) {
+func (t *ConnTracker) removeConnRef(connID uint64) {
 	t.usersMu.Lock()
 	if ref, ok := t.connMap[connID]; ok {
 		ids := t.connectionsByUUID[ref.uuid]
@@ -601,8 +551,7 @@ type trackedConn struct {
 	net.Conn
 	tracker  *ConnTracker
 	us       *userStats // per-user stats (upload/download atomics + IP tracking)
-	userID   int        // user ID for device tracking
-	connID   string
+	connID   uint64
 	sourceIP string
 	limiter  *rate.Limiter
 	ctx      context.Context
@@ -671,8 +620,7 @@ type trackedPacketConn struct {
 	N.PacketConn
 	tracker  *ConnTracker
 	us       *userStats
-	userID   int
-	connID   string
+	connID   uint64
 	sourceIP string
 	limiter  *rate.Limiter
 	ctx      context.Context

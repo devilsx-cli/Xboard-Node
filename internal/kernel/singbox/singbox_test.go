@@ -174,7 +174,15 @@ func TestConnTrackerCloseByIDClosesTrackedConnection(t *testing.T) {
 	if !ok {
 		t.Fatalf("wrapped type = %T, want *trackedConn", wrapped)
 	}
-	if !tracker.CloseByID(tracked.connID) {
+	if tracked.connID != 1 {
+		t.Fatalf("unexpected first connection ID %d", tracked.connID)
+	}
+	for _, invalid := range []string{"1", "sb-01", "sb-+1", "sb-1 ", "SB-1"} {
+		if tracker.CloseByID(invalid) {
+			t.Fatalf("closed valid connection for malformed ID %q", invalid)
+		}
+	}
+	if !tracker.CloseByID("sb-1") {
 		t.Fatal("CloseByID() = false, want true")
 	}
 	if !base.closed {
