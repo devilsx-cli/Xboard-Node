@@ -2,6 +2,7 @@ package tracker
 
 import (
 	"testing"
+	"time"
 )
 
 func TestProcess_InitialTraffic(t *testing.T) {
@@ -228,5 +229,29 @@ func TestTrafficAccumulation(t *testing.T) {
 	// Total: 100+200+50 = 350 upload, 200+300+100 = 600 download
 	if flushed[1] != [2]int64{350, 600} {
 		t.Errorf("accumulated: got %v, want [350,600]", flushed[1])
+	}
+}
+
+func TestDeviceReportsRemainIndependentAndRefresh(t *testing.T) {
+	tr := New()
+	now := time.Now()
+	tr.Process(nil, map[int]map[string]bool{1: {"192.0.2.1": true}}, 1)
+	first := tr.deviceReport(&tr.restDevices, now)
+	if len(tr.deviceReport(&tr.wsDevices, now)) != 1 {
+		t.Fatal("REST consumed WS report")
+	}
+	tr.RetryAliveIPs()
+	if len(tr.deviceReport(&tr.restDevices, now)) != 1 {
+		t.Fatal("failed REST report not retried")
+	}
+	if len(tr.deviceReport(&tr.wsDevices, now.Add(2*time.Minute))) != 1 {
+		t.Fatal("missing TTL refresh")
+	}
+	tr.Process(nil, map[int]map[string]bool{}, 0)
+	if cleared := tr.deviceReport(&tr.wsDevices, now.Add(3*time.Minute)); cleared == nil || len(cleared) != 0 {
+		t.Fatal("missing empty snapshot")
+	}
+	if len(first[1]) != 1 {
+		t.Fatal("encoding snapshot was modified")
 	}
 }

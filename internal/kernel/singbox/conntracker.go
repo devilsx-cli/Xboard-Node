@@ -533,33 +533,53 @@ type RateLimitedWriter struct {
 	ctx     context.Context
 }
 
-// Write implements io.Writer with rate limiting.
-func (w *RateLimitedWriter) Write(b []byte) (int, error) {
-	// Truncate to burst size
-	if burst := w.limiter.Burst(); len(b) > burst {
-		b = b[:burst]
+// waitBytes splits accounting into chunks small enough for a rate change on a live
+// connection. All finite buckets in SpeedTracker have a burst of at least 64 KiB.
+func waitBytes(ctx context.Context, bucket *rate.Limiter, size int64) error {
+	if bucket == nil || size <= 0 || bucket.Limit() == rate.Inf {
+		return nil
 	}
-
-	// Fast path: check if tokens available (non-blocking)
-	if w.limiter.AllowN(time.Now(), len(b)) {
-		return w.writer.Write(b)
-	}
-
-	// Slow path: wait for tokens with context cancellation support
-	resv := w.limiter.ReserveN(time.Now(), len(b))
-	if delay := resv.Delay(); delay > 0 {
-		timer := time.NewTimer(delay)
-		defer timer.Stop()
-		select {
-		case <-timer.C:
-			// Tokens available, proceed
-		case <-w.ctx.Done():
-			resv.Cancel()
-			return 0, w.ctx.Err()
+	for size > 0 {
+		burst := bucket.Burst()
+		chunk := int(min(size, int64(burst), int64(64*1024)))
+		if chunk <= 0 {
+			return io.ErrNoProgress
 		}
+		if !bucket.AllowN(time.Now(), chunk) {
+			if err := bucket.WaitN(ctx, chunk); err != nil {
+				return err
+			}
+		}
+		size -= int64(chunk)
 	}
+	return nil
+}
 
-	return w.writer.Write(b)
+func writeLimited(ctx context.Context, bucket *rate.Limiter, writer io.Writer, data []byte) (int, error) {
+	if bucket == nil || bucket.Limit() == rate.Inf {
+		return writer.Write(data)
+	}
+	written := 0
+	for len(data) > 0 {
+		n := min(len(data), 64*1024)
+		if err := waitBytes(ctx, bucket, int64(n)); err != nil {
+			return written, err
+		}
+		count, err := writer.Write(data[:n])
+		written += count
+		if err != nil {
+			return written, err
+		}
+		if count != n {
+			return written, io.ErrShortWrite
+		}
+		data = data[n:]
+	}
+	return written, nil
+}
+
+func (w *RateLimitedWriter) Write(b []byte) (int, error) {
+	return writeLimited(w.ctx, w.limiter, w.writer, b)
 }
 
 // RateLimitedReadCloser wraps a Reader with non-blocking rate limiting.
@@ -569,31 +589,10 @@ type RateLimitedReadCloser struct {
 	ctx     context.Context
 }
 
-// Read implements io.Reader with rate limiting.
 func (r *RateLimitedReadCloser) Read(b []byte) (int, error) {
-	// Truncate to burst size
-	if burst := r.limiter.Burst(); len(b) > burst {
-		b = b[:burst]
-	}
-
 	n, err := r.reader.Read(b)
-	if n > 0 && r.limiter != nil {
-		// Fast path: check if tokens available
-		if !r.limiter.AllowN(time.Now(), n) {
-			// Slow path: wait with context cancellation
-			resv := r.limiter.ReserveN(time.Now(), n)
-			if delay := resv.Delay(); delay > 0 {
-				timer := time.NewTimer(delay)
-				defer timer.Stop()
-				select {
-				case <-timer.C:
-					// Tokens available
-				case <-r.ctx.Done():
-					resv.Cancel()
-					return n, r.ctx.Err()
-				}
-			}
-		}
+	if waitErr := waitBytes(r.ctx, r.limiter, int64(n)); waitErr != nil {
+		return n, waitErr
 	}
 	return n, err
 }
@@ -611,63 +610,20 @@ type trackedConn struct {
 }
 
 func (c *trackedConn) Read(b []byte) (int, error) {
-	if c.limiter != nil {
-		if burst := c.limiter.Burst(); len(b) > burst {
-			b = b[:burst]
-		}
-	}
 	n, err := c.Conn.Read(b)
-	if n > 0 {
-		if c.us != nil {
-			c.us.upload.Add(int64(n)) // 从入站读取 = 用户上传
-		}
-		if c.limiter != nil {
-			// Non-blocking rate limiting
-			if !c.limiter.AllowN(time.Now(), n) {
-				resv := c.limiter.ReserveN(time.Now(), n)
-				if delay := resv.Delay(); delay > 0 {
-					timer := time.NewTimer(delay)
-					defer timer.Stop()
-					select {
-					case <-timer.C:
-						// Tokens available
-					case <-c.ctx.Done():
-						resv.Cancel()
-						return n, c.ctx.Err()
-					}
-				}
-			}
-		}
+	if c.us != nil {
+		c.us.upload.Add(int64(n))
+	}
+	if waitErr := waitBytes(c.ctx, c.limiter, int64(n)); waitErr != nil {
+		return n, waitErr
 	}
 	return n, err
 }
 
 func (c *trackedConn) Write(b []byte) (int, error) {
-	// Apply rate limiting before write
-	if c.limiter != nil {
-		if burst := c.limiter.Burst(); len(b) > burst {
-			b = b[:burst]
-		}
-		// Non-blocking check first
-		if !c.limiter.AllowN(time.Now(), len(b)) {
-			resv := c.limiter.ReserveN(time.Now(), len(b))
-			if delay := resv.Delay(); delay > 0 {
-				timer := time.NewTimer(delay)
-				defer timer.Stop()
-				select {
-				case <-timer.C:
-					// Tokens available
-				case <-c.ctx.Done():
-					resv.Cancel()
-					return 0, c.ctx.Err()
-				}
-			}
-		}
-	}
-
-	n, err := c.Conn.Write(b)
-	if n > 0 && c.us != nil {
-		c.us.download.Add(int64(n)) // 向入站写入 = 用户下载
+	n, err := writeLimited(c.ctx, c.limiter, c.Conn, b)
+	if c.us != nil {
+		c.us.download.Add(int64(n))
 	}
 	return n, err
 }
@@ -683,43 +639,26 @@ func (c *trackedConn) Close() error {
 	return c.Conn.Close()
 }
 
-// makeCountFunc builds a CountFunc for zero-copy byte counting via sing's
-// ReadCounter/WriteCounter unwrap interfaces.
-func (c *trackedConn) makeCountFunc(counter *atomic.Int64) N.CountFunc {
-	if c.limiter == nil {
+// The sing counter callback runs after each successful transfer.
+func countTraffic(ctx context.Context, bucket *rate.Limiter, counter *atomic.Int64) N.CountFunc {
+	if bucket == nil {
 		return func(n int64) { counter.Add(n) }
 	}
-	return func(n int64) {
-		counter.Add(n)
-		// Non-blocking rate limiting with context cancellation
-		if !c.limiter.AllowN(time.Now(), int(n)) {
-			resv := c.limiter.ReserveN(time.Now(), int(n))
-			if delay := resv.Delay(); delay > 0 {
-				timer := time.NewTimer(delay)
-				defer timer.Stop()
-				select {
-				case <-timer.C:
-					// Tokens available
-				case <-c.ctx.Done():
-					resv.Cancel()
-				}
-			}
-		}
-	}
+	return func(n int64) { counter.Add(n); _ = waitBytes(ctx, bucket, n) }
 }
 
 func (c *trackedConn) UnwrapReader() (io.Reader, []N.CountFunc) {
 	if c.us == nil {
 		return c.Conn, nil
 	}
-	return c.Conn, []N.CountFunc{c.makeCountFunc(&c.us.upload)} // 从入站读取 = 用户上传
+	return c.Conn, []N.CountFunc{countTraffic(c.ctx, c.limiter, &c.us.upload)} // 从入站读取 = 用户上传
 }
 
 func (c *trackedConn) UnwrapWriter() (io.Writer, []N.CountFunc) {
 	if c.us == nil {
 		return c.Conn, nil
 	}
-	return c.Conn, []N.CountFunc{c.makeCountFunc(&c.us.download)} // 向入站写入 = 用户下载
+	return c.Conn, []N.CountFunc{countTraffic(c.ctx, c.limiter, &c.us.download)} // 向入站写入 = 用户下载
 }
 
 func (c *trackedConn) Upstream() any           { return c.Conn }
@@ -742,56 +681,24 @@ type trackedPacketConn struct {
 
 func (c *trackedPacketConn) ReadPacket(buffer *buf.Buffer) (singM.Socksaddr, error) {
 	dest, err := c.PacketConn.ReadPacket(buffer)
-	if err == nil {
-		n := int64(buffer.Len())
-		if c.us != nil {
-			c.us.upload.Add(n) // 从入站读取 = 用户上传
-		}
-		if c.limiter != nil {
-			// Non-blocking rate limiting with context cancellation
-			if !c.limiter.AllowN(time.Now(), int(n)) {
-				resv := c.limiter.ReserveN(time.Now(), int(n))
-				if delay := resv.Delay(); delay > 0 {
-					timer := time.NewTimer(delay)
-					defer timer.Stop()
-					select {
-					case <-timer.C:
-						// Tokens available
-					case <-c.ctx.Done():
-						resv.Cancel()
-						return dest, c.ctx.Err()
-					}
-				}
-			}
-		}
+	if err != nil {
+		return dest, err
 	}
-	return dest, err
+	n := int64(buffer.Len())
+	if c.us != nil {
+		c.us.upload.Add(n)
+	}
+	return dest, waitBytes(c.ctx, c.limiter, n)
 }
 
 func (c *trackedPacketConn) WritePacket(buffer *buf.Buffer, dest singM.Socksaddr) error {
 	n := int64(buffer.Len())
-
-	// Apply rate limiting before write
-	if c.limiter != nil {
-		if !c.limiter.AllowN(time.Now(), int(n)) {
-			resv := c.limiter.ReserveN(time.Now(), int(n))
-			if delay := resv.Delay(); delay > 0 {
-				timer := time.NewTimer(delay)
-				defer timer.Stop()
-				select {
-				case <-timer.C:
-					// Tokens available
-				case <-c.ctx.Done():
-					resv.Cancel()
-					return c.ctx.Err()
-				}
-			}
-		}
+	if err := waitBytes(c.ctx, c.limiter, n); err != nil {
+		return err
 	}
-
 	err := c.PacketConn.WritePacket(buffer, dest)
 	if err == nil && c.us != nil {
-		c.us.download.Add(n) // 向入站写入 = 用户下载
+		c.us.download.Add(n)
 	}
 	return err
 }
@@ -807,41 +714,18 @@ func (c *trackedPacketConn) Close() error {
 	return c.PacketConn.Close()
 }
 
-func (c *trackedPacketConn) makeCountFunc(counter *atomic.Int64) N.CountFunc {
-	if c.limiter == nil {
-		return func(n int64) { counter.Add(n) }
-	}
-	return func(n int64) {
-		counter.Add(n)
-		// Non-blocking rate limiting with context cancellation
-		if !c.limiter.AllowN(time.Now(), int(n)) {
-			resv := c.limiter.ReserveN(time.Now(), int(n))
-			if delay := resv.Delay(); delay > 0 {
-				timer := time.NewTimer(delay)
-				defer timer.Stop()
-				select {
-				case <-timer.C:
-					// Tokens available
-				case <-c.ctx.Done():
-					resv.Cancel()
-				}
-			}
-		}
-	}
-}
-
 func (c *trackedPacketConn) UnwrapPacketReader() (N.PacketReader, []N.CountFunc) {
 	if c.us == nil {
 		return c.PacketConn, nil
 	}
-	return c.PacketConn, []N.CountFunc{c.makeCountFunc(&c.us.download)}
+	return c.PacketConn, []N.CountFunc{countTraffic(c.ctx, c.limiter, &c.us.upload)}
 }
 
 func (c *trackedPacketConn) UnwrapPacketWriter() (N.PacketWriter, []N.CountFunc) {
 	if c.us == nil {
 		return c.PacketConn, nil
 	}
-	return c.PacketConn, []N.CountFunc{c.makeCountFunc(&c.us.upload)}
+	return c.PacketConn, []N.CountFunc{countTraffic(c.ctx, c.limiter, &c.us.download)}
 }
 
 func (c *trackedPacketConn) Upstream() any           { return c.PacketConn }

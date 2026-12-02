@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -86,12 +87,13 @@ type Service struct {
 
 // pullResult carries the outcome of an async pullViaAPI back to the main goroutine.
 type pullResult struct {
-	config       *model.NodeSpec
-	users        []model.UserSpec
-	configHash   string
-	userHash     string
-	userRevision uint64
-	certChanged  bool
+	baseConfigHash string
+	config         *model.NodeSpec
+	users          []model.UserSpec
+	configHash     string
+	userHash       string
+	userRevision   uint64
+	certChanged    bool
 }
 
 // apiBackoff implements simple exponential backoff for API failures.
@@ -159,6 +161,9 @@ func newService(cfg *config.Config, cp controlplane.ControlPlane) *Service {
 
 	l := limiter.New()
 	st := limiter.NewSpeedTracker(l)
+	if !cfg.IsStandalone() {
+		st.EnablePanelUpdates()
+	}
 
 	return &Service{
 		cfg:          cfg,
@@ -299,6 +304,11 @@ func (s *Service) initialSetup(ctx context.Context) error {
 		return err
 	}
 
+	policy, err := bootstrap.Config.DynamicLimit.Policy()
+	if err != nil {
+		return err
+	}
+	s.speedTracker.SetDynamicPolicy(policy)
 	s.metricsMu.Lock()
 	s.lastConfig = bootstrap.Config
 	s.metricsMu.Unlock()
@@ -556,7 +566,7 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 		if newConfigHash == s.lastConfigHash {
 			return
 		}
-		s.applyConfig(ctx, event.Config, newConfigHash)
+		s.applyConfig(ctx, event.Config, newConfigHash, false)
 
 	case controlplane.EventSyncUsers:
 		if event.Users == nil {
@@ -609,7 +619,6 @@ func (s *Service) pullViaAPIAsync(ctx context.Context) {
 
 	currentConfigHash := s.lastConfigHash
 	userRevision := s.userRevision
-	certChanged := s.cert.CertRenewed()
 
 	go func() {
 		defer s.pullActive.Store(false)
@@ -621,7 +630,8 @@ func (s *Service) pullViaAPIAsync(ctx context.Context) {
 		}
 		s.pullBackoff.onSuccess()
 
-		result := pullResult{certChanged: certChanged, userRevision: userRevision}
+		certChanged := s.cert.CertRenewed()
+		result := pullResult{baseConfigHash: currentConfigHash, certChanged: certChanged, userRevision: userRevision}
 		if snapshot.Config != nil {
 			result.config = snapshot.Config
 			result.configHash = computeConfigHash(snapshot.Config)
@@ -644,8 +654,15 @@ func (s *Service) pullViaAPIAsync(ctx context.Context) {
 // applyPullResult processes the result of an async pullViaAPI on the main goroutine.
 func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 	s.wsResyncPending.Store(false)
+	if result.config != nil && result.baseConfigHash != s.lastConfigHash {
+		// A WS update was committed while this poll was in flight.
+		result.config = nil
+		if source, ok := s.source.(interface{ ResetConfigETag() }); ok {
+			source.ResetConfigETag()
+		}
+	}
 	if result.config != nil {
-		if !s.applyConfig(ctx, result.config, result.configHash) {
+		if !s.applyConfig(ctx, result.config, result.configHash, result.certChanged) {
 			if source, ok := s.source.(interface{ ResetConfigETag() }); ok {
 				source.ResetConfigETag()
 			}
@@ -891,10 +908,24 @@ func subtractUsers(base, delta []model.UserSpec) []model.UserSpec {
 }
 
 // Commit the configuration and its hash only after the kernel accepts it.
-func (s *Service) applyConfig(ctx context.Context, candidate *model.NodeSpec, hash string) bool {
+func (s *Service) applyConfig(ctx context.Context, candidate *model.NodeSpec, hash string, certChanged bool) bool {
 	if err := validateNodeRuntime(s.cfg, s.kernel.Protocols(), candidate, s.cert.TLSCert()); err != nil {
 		nlog.Core().Warn("runtime config validation failed", "error", err)
 		return false
+	}
+	policy, err := candidate.DynamicLimit.Policy()
+	if err != nil {
+		nlog.Core().Warn("invalid panel dynamic limit", "error", err)
+		return false
+	}
+	// A policy-only update must preserve inbound connections. A certificate refresh
+	// may use the same config hash, so only skip reload when the policy actually changed.
+	policyChanged := s.lastConfig == nil || !reflect.DeepEqual(s.lastConfig.DynamicLimit, candidate.DynamicLimit)
+	policyOnly := false
+	if policyChanged && !certChanged && s.lastConfig != nil && s.kernel.IsRunning() {
+		old := *s.lastConfig
+		old.DynamicLimit = candidate.DynamicLimit
+		policyOnly = computeConfigHash(&old) == hash
 	}
 	previousCert := s.cfg.Cert
 	previousLog := s.cfg.Kernel.LogLevel
@@ -903,7 +934,7 @@ func (s *Service) applyConfig(ctx context.Context, candidate *model.NodeSpec, ha
 		nlog.Core().Warn("runtime config rejected", "error", err)
 		return false
 	}
-	if !s.applyKernelConfig(candidate) {
+	if !policyOnly && !s.applyKernelConfig(candidate) {
 		s.cfg.Kernel.LogLevel = previousLog
 		if candidate.CertConfig != nil {
 			if err := s.applyNodeCert(ctx, &previousCert); err != nil {
@@ -911,6 +942,9 @@ func (s *Service) applyConfig(ctx context.Context, candidate *model.NodeSpec, ha
 			}
 		}
 		return false
+	}
+	if policyChanged {
+		s.speedTracker.SetDynamicPolicy(policy)
 	}
 	s.metricsMu.Lock()
 	s.lastConfig = candidate
@@ -945,11 +979,13 @@ func (s *Service) trackAndEnforce(ctx context.Context) {
 
 	traffic, aliveIPs, connCount, err := s.kernel.GetUserTraffic(ctx)
 	if err != nil {
+		s.speedTracker.Observe(time.Now(), nil)
 		nlog.Core().Debug("get user traffic failed", "error", err)
 		return
 	}
 
 	s.tracker.Process(traffic, aliveIPs, connCount)
+	s.speedTracker.Observe(time.Now(), traffic)
 
 	// Only log stats if there's actual traffic or connections
 	if connCount > 0 || len(traffic) > 0 {
@@ -1034,8 +1070,8 @@ func (s *Service) sendReport() error {
 		Disk:              [2]uint64{status.DiskTotal, status.DiskUsed},
 		Metrics:           metrics,
 	}); err != nil {
-		if len(aliveIPs) > 0 {
-			s.tracker.RestoreAliveIPs(aliveIPs)
+		if aliveIPs != nil {
+			s.tracker.RetryAliveIPs()
 		}
 		return err
 	}
@@ -1166,8 +1202,7 @@ func (s *Service) sendDeviceBatch() {
 		return
 	}
 
-	devices := s.tracker.FlushAliveIPs()
-	// FlushAliveIPs returns nil if no changes since last flush
+	devices := s.tracker.WSDevices()
 	if devices == nil {
 		nlog.Core().Debug("device snapshot unchanged, skipping")
 		return

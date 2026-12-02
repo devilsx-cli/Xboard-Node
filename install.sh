@@ -752,8 +752,9 @@ discover_node_units() {
     local files loaded unit details line id exec_start working fragment executable argv path arg i
     local marker='argv[]=' part
     local -a args
-    files=$(systemctl list-unit-files --type=service --no-legend --no-pager 'xboard-node*.service')
-    loaded=$(systemctl list-units --all --type=service --no-legend --no-pager 'xboard-node*.service')
+    # 部分 systemd 版本在通配符没有匹配项时返回 1。枚举成功后再按名称筛选。
+    files=$(systemctl list-unit-files --type=service --no-legend --no-pager)
+    loaded=$(systemctl list-units --all --type=service --no-legend --no-pager --plain)
     while read -r unit; do
         [[ "$unit" =~ ^xboard-node([-@][A-Za-z0-9_.-]+)?\.service$ ]] || continue
         if [ "$scope" != uninstall ] && [ -f "$NODE_STATE_DIR/$unit.removed" ]; then
@@ -1496,4 +1497,6 @@ main() {
     esac
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi

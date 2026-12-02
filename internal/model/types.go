@@ -3,6 +3,7 @@ package model
 import "github.com/cedar2025/xboard-node/internal/config"
 
 type NodeSpec struct {
+	DynamicLimit    *config.DynamicLimitConfig
 	Protocol        string
 	ListenIP        string
 	ServerPort      int
