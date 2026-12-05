@@ -16,6 +16,7 @@ type speedUser struct {
 	base               int
 	bucket             *rate.Limiter
 	until              time.Time
+	triggerMbps        float64
 	start              time.Time
 	baseline, previous [2]int64
 }
@@ -130,6 +131,45 @@ func (t *SpeedTracker) LimitedUserCount() int {
 	return t.limited
 }
 
+type DynamicLimitStatus struct {
+	SpeedMbps        int     `json:"speed_mbps"`
+	TriggerMbps      float64 `json:"trigger_mbps"`
+	RemainingSeconds int     `json:"remaining_seconds"`
+}
+
+// An empty snapshot clears previous hits. A nil snapshot means disabled.
+func (t *SpeedTracker) DynamicLimits(now time.Time) map[int]DynamicLimitStatus {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	p := t.policy
+	if p == nil {
+		return nil
+	}
+	hits := make(map[int]DynamicLimitStatus)
+	if t.limited == 0 || !p.ActiveAt(now) {
+		return hits
+	}
+	var end time.Time
+	for id, u := range t.users {
+		if !u.until.After(now) || (u.base > 0 && u.base <= p.LimitMbps) {
+			continue
+		}
+		if len(hits) == 0 {
+			end = p.PeriodEnd(now)
+		}
+		until := u.until
+		if !end.IsZero() && end.Before(until) {
+			until = end
+		}
+		hits[id] = DynamicLimitStatus{
+			SpeedMbps:        p.LimitMbps,
+			TriggerMbps:      math.Round(u.triggerMbps*100) / 100,
+			RemainingSeconds: int(math.Ceil(until.Sub(now).Seconds())),
+		}
+	}
+	return hits
+}
+
 // Observe reads the kernel's cumulative counters without draining accounting data.
 func (t *SpeedTracker) Observe(now time.Time, traffic map[int][2]int64) {
 	t.mu.Lock()
@@ -171,9 +211,11 @@ func (t *SpeedTracker) Observe(now time.Time, traffic map[int][2]int64) {
 		bytes := float64(counters[0]-u.baseline[0]) + float64(counters[1]-u.baseline[1])
 		u.start = now
 		u.baseline = counters
-		if bytes/elapsed.Seconds() <= float64(p.TriggerMbps)*125000 || (u.base > 0 && u.base <= p.LimitMbps) {
+		bytesPerSecond := bytes / elapsed.Seconds()
+		if bytesPerSecond <= float64(p.TriggerMbps)*125000 || (u.base > 0 && u.base <= p.LimitMbps) {
 			continue
 		}
+		u.triggerMbps = bytesPerSecond / 125000
 		u.until = now.Add(p.Hold)
 		u.syncBucket(true, p)
 		if u.base <= 0 {

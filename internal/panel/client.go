@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"reflect"
@@ -187,6 +188,15 @@ func (c *Client) Report(reportID, confirmedReportID string, traffic map[int][2]i
 
 	err := c.postJSON("/api/v2/server/report", payload)
 	var responseError *apiStatusError
+	// Optional monitoring must not strand a traffic batch at a proxy body limit.
+	// Preserve both report IDs and all billing data on the single smaller retry.
+	if _, ok := metrics["dynamic_limits"]; ok && errors.As(err, &responseError) && responseError.code == http.StatusRequestEntityTooLarge {
+		smaller := maps.Clone(metrics)
+		delete(smaller, "dynamic_limits")
+		smaller["dynamic_limits_omitted"] = true
+		payload["metrics"] = smaller
+		err = c.postJSON("/api/v2/server/report", payload)
+	}
 	if c.machineID == 0 && errors.As(err, &responseError) && missingEndpoint(responseError.code) {
 		c.legacyREST.Store(true)
 		return c.reportLegacy(traffic, alive, cpu, mem, swap, disk)

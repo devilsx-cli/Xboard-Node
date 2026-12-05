@@ -19,6 +19,37 @@ func newTestServer(handler http.HandlerFunc) (*httptest.Server, *Client) {
 	return ts, client
 }
 
+func TestOversizedMonitorRetriesSameTrafficBatch(t *testing.T) {
+	ts, client := newTestServer(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			ReportID    string           `json:"report_id"`
+			ConfirmedID string           `json:"confirmed_report_id"`
+			Traffic     map[int][2]int64 `json:"traffic"`
+			Metrics     map[string]any   `json:"metrics"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+			return
+		}
+		if body.ReportID != "current" || body.ConfirmedID != "previous" || body.Traffic[1] != [2]int64{123, 456} {
+			t.Error("traffic batch changed")
+		}
+		if _, ok := body.Metrics["dynamic_limits"]; ok {
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			return
+		}
+		if body.Metrics["dynamic_limits_omitted"] != true || body.Metrics["kernel_status"] != true {
+			t.Error("missing reduced status")
+		}
+	})
+	defer ts.Close()
+	metrics := map[string]any{"kernel_status": true, "dynamic_limits": map[int]any{1: true}}
+	err := client.Report("current", "previous", map[int][2]int64{1: {123, 456}}, nil, nil, 0, [2]uint64{}, [2]uint64{}, [2]uint64{}, metrics)
+	if err != nil || metrics["dynamic_limits"] == nil {
+		t.Fatal("reduced report failed or mutated original metrics", err)
+	}
+}
+
 func TestGetConfig_Success(t *testing.T) {
 	ts, client := newTestServer(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/v1/server/UniProxy/config" {

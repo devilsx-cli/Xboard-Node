@@ -1056,6 +1056,8 @@ perform_uninstall() {
     discover_node_units uninstall
     if ! confirm_uninstall; then
         log_info '已取消卸载。'
+        # Let the parent menu distinguish cancellation from successful removal.
+        if [ "$INTERACTIVE_INSTALL" -eq 1 ]; then exit 125; fi
         return 0
     fi
 
@@ -1313,6 +1315,12 @@ run_menu_action() {
     local status=0
     redraw_menu_screen
     "$BASH" "$0" "$1" --interactive || status=$?
+    if [ "$1" = uninstall ]; then
+        case "$status" in
+            0) return 1 ;;  # Leave the menu before trying to run a removed script.
+            125) return 0 ;;
+        esac
+    fi
     if [ "$status" -eq 130 ]; then
         return 1
     fi
@@ -1358,10 +1366,15 @@ perform_service_action() {
     if [ "$INTERACTIVE_INSTALL" -eq 1 ] && [ "${#NODE_UNITS[@]}" -gt 1 ]; then
         show_node_configs
         while true; do
-            read -r -p '输入配置编号，A 全部，0 返回 [默认 A]：' selection || return 0
+            if [ "$ACTION" = logs ]; then
+                read -r -p '查看哪份配置的日志？输入编号，A 合并查看，0 返回：' selection || return 0
+            else
+                read -r -p '输入配置编号，A 全部，0 返回 [默认 A]：' selection || return 0
+                selection=${selection:-A}
+            fi
             case "$selection" in
                 0) return 0 ;;
-                ''|a|A) break ;;
+                a|A) break ;;
             esac
             if [[ "$selection" =~ ^[1-9][0-9]{0,5}$ ]] && [ "$selection" -le "${#NODE_UNITS[@]}" ]; then
                 selected=("${NODE_UNITS[selection-1]}")
@@ -1371,7 +1384,10 @@ perform_service_action() {
         done
     fi
     if [ "$ACTION" = logs ]; then
-        for unit in "${selected[@]}"; do log_args+=(-u "$unit"); done
+        for unit in "${selected[@]}"; do
+            printf '日志服务：%s\n' "$unit"
+            log_args+=(-u "$unit")
+        done
         journalctl "${log_args[@]}" -n 100 --no-pager
     else
         systemctl "$ACTION" "${selected[@]}"
@@ -1384,16 +1400,10 @@ perform_menu() {
         log_error '请先下载脚本到本地，再用 bash 运行。'
         exit 1
     fi
-    local selection action unit running invalid=0
+    local selection action invalid=0
     while true; do
         redraw_menu_screen
-        discover_node_units
-        running=0
-        for unit in "${NODE_UNITS[@]}"; do
-            if systemctl is-active --quiet "$unit"; then running=$((running + 1)); fi
-        done
         printf '\n%bXboard-Node 后端管理%b\n' "$CYAN$BOLD" "$NC"
-        printf '配置 %s  ·  运行中 %s\n' "${#NODE_UNITS[@]}" "$running"
         cat <<'MENU'
 ────────────────────────────────
   1. 安装
@@ -1404,7 +1414,7 @@ perform_menu() {
   5. 停止
   6. 重启
   7. 查看状态
-  8. 查看运行日志
+  8. 按配置查看运行日志
   9. 增减节点
  10. 卸载
 ────────────────────────────────
@@ -1497,6 +1507,6 @@ main() {
     esac
 }
 
-if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]}" == "$0" ]]; then
     main "$@"
 fi

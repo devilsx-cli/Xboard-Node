@@ -350,6 +350,7 @@ func TestValidateNodeRuntimeRejectsRealityWithoutServerNameOrDest(t *testing.T) 
 func TestPanelPolicyUpdatesExistingConnectionWithoutKernelReload(t *testing.T) {
 	k := &fakeKernel{running: true}
 	s := newTestService(k)
+	s.source = &controlplane.LocalControlPlane{}
 	s.cfg = &config.Config{Kernel: config.KernelConfig{Type: "singbox"}}
 	s.speedTracker.EnablePanelUpdates()
 	s.updateUserState([]model.UserSpec{{ID: 1, UUID: "a"}})
@@ -379,6 +380,9 @@ func TestPanelPolicyUpdatesExistingConnectionWithoutKernelReload(t *testing.T) {
 	start := time.Now()
 	s.speedTracker.Observe(start, map[int][2]int64{1: {0, 0}})
 	s.speedTracker.Observe(start.Add(60*time.Second), map[int][2]int64{1: {751000000, 0}})
+	if hits, ok := s.wsMetrics()["dynamic_limits"].(map[int]limiter.DynamicLimitStatus); !ok || hits[1].SpeedMbps != 30 {
+		t.Fatal("missing dynamic limit in status report", hits)
+	}
 	if live.Limit() != 3750000 || k.reloadCalls != 0 {
 		t.Fatal("live connection or reload", live.Limit(), k.reloadCalls)
 	}
@@ -398,6 +402,9 @@ func TestPanelPolicyUpdatesExistingConnectionWithoutKernelReload(t *testing.T) {
 	}
 	off := decode(`{"protocol":"vless","server_port":443,"dynamic_limit":{"enabled":false}}`)
 	send(off)
+	if _, ok := s.wsMetrics()["dynamic_limits"]; ok {
+		t.Fatal("disabled rule still reported")
+	}
 	if live.Limit() != rate.Inf || s.speedTracker.GetLimiter("a") != live || k.reloadCalls != 0 {
 		t.Fatal("disable interrupted session or left limit")
 	}

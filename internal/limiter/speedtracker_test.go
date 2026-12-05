@@ -175,6 +175,10 @@ func TestDynamicLimitsFollowUsersAndRestoreCurrentPlan(t *testing.T) {
 		t.Fatal("threshold equality should not trigger")
 	}
 	sample(120, 750000001, 750000000)
+	hits := st.DynamicLimits(now.Add(120 * time.Second))
+	if len(hits) != 1 || hits[1] != (DynamicLimitStatus{SpeedMbps: 30, TriggerMbps: 100, RemainingSeconds: 600}) {
+		t.Fatalf("unexpected dynamic limits: %+v", hits)
+	}
 	if a.Limit() != 3750000 || st.GetLimiter("b").Limit() != 1250000 || st.GetLimiter("c") != nil {
 		t.Fatal("effective cap or exemption")
 	}
@@ -186,6 +190,13 @@ func TestDynamicLimitsFollowUsersAndRestoreCurrentPlan(t *testing.T) {
 	}
 	sample(719, 0, 0)
 	sample(720, 0, 0)
+	if hits := st.DynamicLimits(now.Add(720 * time.Second)); hits == nil || len(hits) != 0 {
+		t.Fatal("expiry must send an empty snapshot")
+	}
+	st.SetDynamicPolicy(nil)
+	if st.DynamicLimits(now) != nil {
+		t.Fatal("disabled policy still reporting")
+	}
 	if a.Limit() != 6250000 || st.LimitedUserCount() != 2 {
 		t.Fatal("expiry didn't restore current plan")
 	}
@@ -220,6 +231,12 @@ func TestDynamicLimitWindowResetAndSchedule(t *testing.T) {
 	st.Observe(now.Add(100*time.Second), nil)
 	observe(110, 3000000000)
 	observe(170, 4000000000)
+	if hit := st.DynamicLimits(now.Add(170 * time.Second))[1]; hit.RemainingSeconds != 130 {
+		t.Fatal("report must end at the schedule boundary", hit)
+	}
+	if !p.PeriodEnd(now.Add(-3 * time.Hour)).Equal(now.Add(5 * time.Minute)) {
+		t.Fatal("adjacent windows should continue through midnight")
+	}
 	if a.Limit() == rate.Inf {
 		t.Fatal("missing trigger")
 	}
@@ -257,6 +274,9 @@ func TestConcurrentDynamicSamplesAndUserRefresh(t *testing.T) {
 					return
 				}
 				bucket.AllowN(time.Now(), 256)
+				if i%10 == 0 {
+					st.DynamicLimits(time.Unix(int64(i)*60, 0))
+				}
 			}
 		}()
 	}

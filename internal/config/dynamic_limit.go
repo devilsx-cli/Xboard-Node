@@ -30,6 +30,19 @@ func (p *DynamicLimitPolicy) ActiveAt(now time.Time) bool {
 	return p.minutes[local.Hour()*60+local.Minute()]
 }
 
+// PeriodEnd joins adjacent windows, including those spanning local midnight.
+// A zero time means that the policy runs all day.
+func (p *DynamicLimitPolicy) PeriodEnd(now time.Time) time.Time {
+	start := now.Truncate(time.Minute)
+	for i := 1; i <= len(p.minutes); i++ {
+		next := start.Add(time.Duration(i) * time.Minute)
+		if !p.ActiveAt(next) {
+			return next
+		}
+	}
+	return time.Time{}
+}
+
 func (c *DynamicLimitConfig) Policy() (*DynamicLimitPolicy, error) {
 	if c == nil || !c.Enabled {
 		return nil, nil

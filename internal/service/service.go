@@ -1127,6 +1127,10 @@ func (s *Service) buildMetrics(status monitor.Status) map[string]interface{} {
 		"limited_users": s.speedTracker.LimitedUserCount(),
 	}
 
+	if active := s.speedTracker.DynamicLimits(time.Now()); active != nil {
+		m["dynamic_limits"] = active
+	}
+
 	// GC metrics.
 	m["gc"] = map[string]interface{}{
 		"num_gc":        status.NumGC,
