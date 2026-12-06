@@ -24,6 +24,7 @@ build-all: build-linux build-linux-arm64
 
 # Run tests
 test:
+	bash tests/install-dependencies.sh
 	bash tests/install-menu.sh
 	go test -v -race -count=1 ./internal/...
 

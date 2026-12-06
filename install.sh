@@ -427,37 +427,63 @@ run_with_retry() {
     local attempts="$1"
     local delay="$2"
     shift 2
-    local i=1
+    local i=1 status=1
     while [ "$i" -le "$attempts" ]; do
         if "$@"; then
             return 0
+        else
+            status=$?
         fi
         if [ "$i" -lt "$attempts" ]; then
-            log_warn "Command failed, retrying in ${delay}s: $*"
+            log_warn "$* 执行失败（退出码 $status），${delay} 秒后重试。" >&2
             sleep "$delay"
         fi
         i=$((i + 1))
+    done
+    log_error "依赖安装失败，请查看上方软件包管理器的错误。失败命令为 $*" >&2
+    return "$status"
+}
+
+has_ca_bundle() {
+    local file
+    for file in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt \
+                /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem /etc/ssl/cert.pem; do
+        if [ -r "$file" ] && [ -s "$file" ]; then
+            return 0
+        fi
     done
     return 1
 }
 
 install_dependencies() {
+    local -a missing=()
+    curl --version >/dev/null 2>&1 || missing+=(curl)
+    has_ca_bundle || missing+=(ca-certificates)
+    if [ "${#missing[@]}" -eq 0 ]; then
+        return 0
+    fi
+    log_step "安装缺少的依赖 ${missing[*]}"
     case "$OS" in
         ubuntu|debian)
-            DEBIAN_FRONTEND=noninteractive run_with_retry 10 3 apt-get update -qq
-            DEBIAN_FRONTEND=noninteractive run_with_retry 10 3 apt-get install -y -qq curl wget ca-certificates >/dev/null 2>&1
+            DEBIAN_FRONTEND=noninteractive run_with_retry 10 3 apt-get update -q || return $?
+            DEBIAN_FRONTEND=noninteractive run_with_retry 10 3 apt-get install -y -q "${missing[@]}" || return $?
             ;;
         centos|rhel|rocky|almalinux|fedora)
             if command -v dnf >/dev/null 2>&1; then
-                run_with_retry 5 3 dnf install -y -q curl wget ca-certificates >/dev/null 2>&1
+                run_with_retry 5 3 dnf install -y -q "${missing[@]}" || return $?
             else
-                run_with_retry 5 3 yum install -y -q curl wget ca-certificates >/dev/null 2>&1
+                run_with_retry 5 3 yum install -y -q "${missing[@]}" || return $?
             fi
             ;;
         *)
             log_warn "OS ${OS} is not in the official support set; continuing best-effort"
+            return 0
             ;;
     esac
+    if ! curl --version >/dev/null 2>&1 || ! has_ca_bundle; then
+        log_error '安装后仍无法使用 curl 或找不到系统 CA 证书，请检查上述安装结果。' >&2
+        return 1
+    fi
 }
 
 ensure_dirs() {
@@ -845,6 +871,15 @@ register_config_names() {
     done
 }
 
+node_config_name() {
+    local i="$1" name file="$NODE_STATE_DIR/${NODE_UNITS[$1]}.name"
+    name=${NODE_CONFIGS[i]##*/}
+    if [ -f "$file" ]; then
+        IFS= read -r name <"$file" || :
+    fi
+    printf '%s' "${name:-${NODE_UNITS[i]}}"
+}
+
 show_node_configs() {
     local i unit name state
     if [ "${#NODE_UNITS[@]}" -eq 0 ]; then
@@ -853,10 +888,7 @@ show_node_configs() {
     fi
     for i in "${!NODE_UNITS[@]}"; do
         unit=${NODE_UNITS[i]}
-        name=${NODE_CONFIGS[i]##*/}
-        if [ -f "$NODE_STATE_DIR/$unit.name" ]; then
-            IFS= read -r name <"$NODE_STATE_DIR/$unit.name"
-        fi
+        name=$(node_config_name "$i")
         if systemctl is-active --quiet "$unit"; then state=运行中; else state=已停止; fi
         printf '  %s. %s [%s]\n     %s\n' "$((i + 1))" "$name" "$state" "${NODE_CONFIGS[i]}"
     done
@@ -1127,8 +1159,7 @@ prompt_install() {
     fi
     read -r -p '内核 [singbox/xray，默认 singbox]：' KERNEL_TYPE || return 1
     KERNEL_TYPE=${KERNEL_TYPE:-$DEFAULT_KERNEL}
-    read -r -s -p '面板下发的令牌：' TOKEN || return 1
-    printf '\n'
+    read -r -p '面板下发的令牌（输入可见）：' TOKEN || return 1
 }
 
 check_config_targets() {
@@ -1355,14 +1386,47 @@ perform_nodes_menu() {
     done
 }
 
+show_service_logs() {
+    local view
+    if [ "$INTERACTIVE_INSTALL" -ne 1 ]; then
+        journalctl "$@" -n 100 --no-pager
+        return
+    fi
+    printf '\n  1. 运行摘要（汇总常见连接错误）\n  2. 完整明细（最近 100 条，可能含用户地址和 UUID）\n  0. 返回\n'
+    while true; do
+        read -r -p '请选择 [默认 1]：' view || return 0
+        case "$view" in
+            0) return 0 ;;
+            1|'') break ;;
+            2) journalctl "$@" -n 100 --no-pager; return ;;
+            *) log_warn '请输入 1、2 或 0。' ;;
+        esac
+    done
+
+    # Bound the journal read on busy nodes. Keep unfamiliar errors visible.
+    printf '\n从最近 1000 条记录中显示最近 100 条运行消息。连接错误按日志条数汇总。\n'
+    journalctl "$@" -n 1000 --no-pager | awk '
+        /process connection from .*REALITY: processed invalid connection/ { count["REALITY 握手未通过"]++; next }
+        /process connection from .*mux connection closed: read frame header: EOF/ { count["多路复用连接关闭"]++; next }
+        /process connection from .*unknown UUID:/ { count["未知 UUID"]++; next }
+        /connection: open connection to .*NXDOMAIN/ { count["域名不存在"]++; next }
+        /connection: open connection to .*connection refused/ { count["目标拒绝连接"]++; next }
+        /connection: open connection to .*i\/o timeout/ { count["出站连接超时"]++; next }
+        { lines[n % 100] = $0; n++ }
+        END {
+            for (i = (n > 100 ? n - 100 : 0); i < n; i++) print lines[i % 100]
+            for (kind in count) printf "  %s  %d 条\n", kind, count[kind]
+        }'
+}
+
 perform_service_action() {
     discover_node_units
     if [ "${#NODE_UNITS[@]}" -eq 0 ]; then
         log_warn '当前没有受管理的节点配置。'
         return 0
     fi
-    local unit selection
-    local -a selected=("${NODE_UNITS[@]}") log_args=()
+    local unit selection i
+    local -a indices=("${!NODE_UNITS[@]}") selected=() log_args=()
     if [ "$INTERACTIVE_INSTALL" -eq 1 ] && [ "${#NODE_UNITS[@]}" -gt 1 ]; then
         show_node_configs
         while true; do
@@ -1377,18 +1441,22 @@ perform_service_action() {
                 a|A) break ;;
             esac
             if [[ "$selection" =~ ^[1-9][0-9]{0,5}$ ]] && [ "$selection" -le "${#NODE_UNITS[@]}" ]; then
-                selected=("${NODE_UNITS[selection-1]}")
+                indices=("$((selection - 1))")
                 break
             fi
             log_warn '请输入列表中的编号。'
         done
     fi
-    if [ "$ACTION" = logs ]; then
-        for unit in "${selected[@]}"; do
-            printf '日志服务：%s\n' "$unit"
+    for i in "${indices[@]}"; do
+        unit=${NODE_UNITS[i]}
+        selected+=("$unit")
+        if [ "$ACTION" = logs ]; then
+            printf '日志配置：%s  (%s)\n' "$(node_config_name "$i")" "$unit"
             log_args+=(-u "$unit")
-        done
-        journalctl "${log_args[@]}" -n 100 --no-pager
+        fi
+    done
+    if [ "$ACTION" = logs ]; then
+        show_service_logs "${log_args[@]}"
     else
         systemctl "$ACTION" "${selected[@]}"
         log_info '服务操作已完成。'
