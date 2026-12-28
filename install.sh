@@ -25,7 +25,11 @@ DEFAULT_HEALTH_PORT=65530
 DEFAULT_KERNEL="singbox"
 DEFAULT_MODE="node"
 DEFAULT_ACTION="install"
-DEFAULT_RELEASE_VERSION="dev"
+# Default to the frozen maintenance release.
+DEFAULT_RELEASE_VERSION="stable"
+LEGACY_BUILD="743d3d4716f1a27a23cfc444283f5b05b097c76d (built 2026-12-06T15:14:19Z)"
+PREVIEW_RELEASE="dev"
+CHANNEL=""
 DEFAULT_LOG_LEVEL="info"
 DEFAULT_KERNEL_LOG_LEVEL="warn"
 DEFAULT_DOWNLOAD_BASE="https://github.com/devilsx-cli/Xboard-Node/releases"
@@ -134,6 +138,7 @@ rollback_install() {
         fi
         restore_backup_file xboard-node "$BINARY_PATH" || return 1
         restore_backup_file xbctl "$CLI_PATH" || return 1
+        restore_backup_file menu.sh "$INSTALLER_COPY_PATH" || return 1
         if [ "$ACTION" = "install" ]; then
             restore_backup_file config.yml "$CONFIG_FILE" || return 1
             restore_backup_file credentials.env "$CREDENTIALS_FILE" || return 1
@@ -243,7 +248,9 @@ usage() {
     --node-type, -T     Explicit node type for node mode
     --name             配置显示名称，留空生成随机五位数
     --kernel, -k        singbox or xray (default: singbox)
-    --version           Release tag or latest (default: dev)
+    dev                 开发增强版（发布标签 dev）
+    stable              现用版（默认，发布标签 stable）
+    --version           Explicit release tag (dev selects preview) or latest
     --binary            Use a local xboard-node binary path instead of downloading
     --xbctl-binary      Use a local xbctl binary path instead of downloading
     --health-port       Local health port (default: 65530, use 0 to disable)
@@ -256,18 +263,26 @@ usage() {
   EXAMPLES:
     bash install.sh
     bash install.sh install --panel https://panel.example.com --token TOKEN --node-id 1
-    bash install.sh upgrade
+    bash install.sh dev
+    bash install.sh upgrade dev
+    bash install.sh upgrade stable
     bash install.sh uninstall --purge --yes
 
 HELP
 }
 
 parse_args() {
-    local positional=()
+    local explicit_version=0
+    if [[ $# == 1 && ( $1 == dev || $1 == stable ) ]]; then ACTION=menu; fi
     while [ $# -gt 0 ]; do
         case "$1" in
             menu|migrate|install|upgrade|nodes|node-add|node-edit|node-remove|uninstall|status|logs|start|stop|restart|help)
                 ACTION="$1"
+                shift
+                ;;
+            dev|stable)
+                if [[ -n $CHANNEL ]]; then log_error '只能指定一个版本通道'; exit 1; fi
+                CHANNEL=$1
                 shift
                 ;;
             --interactive)
@@ -307,6 +322,7 @@ parse_args() {
                 shift 2
                 ;;
             --version)
+                explicit_version=1
                 RELEASE_VERSION="$2"
                 shift 2
                 ;;
@@ -348,14 +364,17 @@ parse_args() {
                 shift
                 ;;
             *)
-                positional+=("$1")
+                log_error '无法识别的参数'; exit 1
                 shift
                 ;;
         esac
     done
 
-    if [ ${#positional[@]} -gt 0 ] && [ "$ACTION" = "install" ]; then
-        ACTION="${positional[0]}"
+    if [[ -n $CHANNEL ]]; then
+        if [[ $explicit_version == 1 || -n $BINARY_SOURCE || -n $CLI_BINARY_SOURCE ]]; then
+            log_error '通道不可与本地二进制或 --version 混用'; exit 1
+        fi
+        if [[ $CHANNEL == dev ]]; then RELEASE_VERSION=$PREVIEW_RELEASE; fi
     fi
 
     case "$KERNEL_TYPE" in
@@ -363,6 +382,12 @@ parse_args() {
         xray|Xray|XRAY) KERNEL_TYPE="xray" ;;
         *) ;;
     esac
+
+    # Both forms use the same release tag.
+    if [[ $RELEASE_VERSION == stable ]]; then RELEASE_VERSION=$DEFAULT_RELEASE_VERSION; fi
+    if [[ ( -n $BINARY_SOURCE && -z $CLI_BINARY_SOURCE ) || ( -z $BINARY_SOURCE && -n $CLI_BINARY_SOURCE ) ]]; then
+        log_error "本地文件必须同时提供 --binary 和 --xbctl-binary。"; exit 1
+    fi
 
     # Auto-detect mode from arguments when --mode is not specified.
     if [ -z "$MODE" ]; then
@@ -564,15 +589,8 @@ select_binary_source() {
         echo "$BINARY_SOURCE"
         return
     fi
-    if [ "$ACTION" = "install" ] && [ "$INTERACTIVE_INSTALL" -eq 0 ] && [ -f "./xboard-node" ]; then
-        echo "./xboard-node"
-        return
-    fi
-    if [ "$ACTION" = "install" ] && [ "$INTERACTIVE_INSTALL" -eq 0 ] && [ -f "./xboard-node-linux-${ARCH}" ]; then
-        echo "./xboard-node-linux-${ARCH}"
-        return
-    fi
-    echo ""
+    # Never select binaries just because they are in the working directory.
+    return 0
 }
 
 resolve_download_url() {
@@ -583,6 +601,25 @@ resolve_download_url() {
         DOWNLOAD_URL="${DEFAULT_DOWNLOAD_BASE}/download/${RELEASE_VERSION}/${artifact}"
     fi
 }
+
+# Pin the old dev assets before executing even their version commands.
+verify_legacy_asset() {
+    [[ $RELEASE_VERSION == "$DEFAULT_RELEASE_VERSION" ]] || return 0
+    local expected actual
+    case "$1-linux-$ARCH" in
+        xbctl-linux-amd64) expected=c0498dffcdf8b05486504350f5801b6787efff00e97e29dea509abaebb641cd4 ;;
+        xbctl-linux-arm64) expected=b966a558d16b59ee8b036662356d7f33a79886bc1c06303e097f56f7a026c0ca ;;
+        xboard-node-linux-amd64) expected=b620bd826169762b7711d8fa539258ef00f6c8c074af27a482d159bfdf654062 ;;
+        xboard-node-linux-arm64) expected=bf4cc0c0e0424731d91ce9ac2def8854bba2f365c2b174e0ac8adb7b4ca12f96 ;;
+        *) log_error "未知的现用版架构或文件"; exit 1 ;;
+    esac
+    if ! actual=$(sha256sum -- "$2") || [[ ${actual%% *} != "$expected" ]]; then
+        log_error "现用版文件与原 dev 发布摘要不符，已取消。"; exit 1
+    fi
+}
+
+# Offline cross-architecture tests override only this invocation boundary.
+run_staged() { "$@"; }
 
 stage_binary() {
     local staged="$TMP_DIR/xboard-node"
@@ -600,8 +637,9 @@ stage_binary() {
         fi
         NODE_DOWNLOADED=1
     fi
+    verify_legacy_asset xboard-node "$staged"
     chmod +x "$staged"
-    if ! NODE_BUILD=$("$staged" -v 2>/dev/null); then
+    if ! NODE_BUILD=$(run_staged "$staged" -v 2>/dev/null); then
         log_error "Downloaded binary failed version check"
         exit 1
     fi
@@ -616,10 +654,6 @@ stage_xbctl() {
             exit 1
         fi
         local_src="$CLI_BINARY_SOURCE"
-    elif [ "$ACTION" = "install" ] && [ "$INTERACTIVE_INSTALL" -eq 0 ] && [ -f "./xbctl" ]; then
-        local_src="./xbctl"
-    elif [ "$ACTION" = "install" ] && [ "$INTERACTIVE_INSTALL" -eq 0 ] && [ -f "./xbctl-linux-${ARCH}" ]; then
-        local_src="./xbctl-linux-${ARCH}"
     fi
     if [ -n "$local_src" ]; then
         log_step "Using local xbctl binary: ${local_src}"
@@ -633,34 +667,47 @@ stage_xbctl() {
         fi
         CLI_DOWNLOADED=1
     fi
+    verify_legacy_asset xbctl "$staged"
     chmod +x "$staged"
-    if ! CLI_BUILD=$("$staged" version 2>/dev/null); then
+    if ! CLI_BUILD=$(run_staged "$staged" version 2>/dev/null); then
         log_error "Downloaded xbctl failed version check"
         exit 1
     fi
 }
 
 stage_release_menu() {
-    if [ "$NODE_DOWNLOADED" -ne 1 ] || [ "$CLI_DOWNLOADED" -ne 1 ]; then
-        return
-    fi
     if [ "${NODE_BUILD#xboard-node }" != "${CLI_BUILD#xbctl }" ]; then
         log_error '节点和 xbctl 的构建版本不一致，请在发布完成后重试。'
         exit 1
     fi
-    if [ "$RELEASE_VERSION" = "$DEFAULT_RELEASE_VERSION" ] && ! "$TMP_DIR/xbctl" help | grep -Fx '  xbctl menu' >/dev/null; then
-        log_error '当前 dev 发布还没有菜单版 xbctl，请在发布完成后重试。'
+    local ref=${CLI_BUILD#xbctl }
+    ref=${ref%% *}
+    if [[ $RELEASE_VERSION == "$PREVIEW_RELEASE" ]]; then
+        if ! [[ $ref =~ ^[0-9a-f]{40}-dev$ ]]; then
+            log_error '开发版构建标识无效，已取消切换'; exit 1
+        fi
+        ref=${ref%-dev}
+    elif [[ $RELEASE_VERSION == "$DEFAULT_RELEASE_VERSION" ]]; then
+        if [[ $NODE_BUILD != "xboard-node $LEGACY_BUILD" ]]; then
+            log_error '稳定版构建标识无效，已取消切换'; exit 1
+        fi
+        return 0
+    fi
+    if [ "$RELEASE_VERSION" = "$PREVIEW_RELEASE" ] && ! run_staged "$TMP_DIR/xbctl" help | grep -Fx '  xbctl menu' >/dev/null; then
+        log_error '当前开发版发布还没有菜单版 xbctl，请在发布完成后重试。'
         exit 1
     fi
 
-    local ref=${CLI_BUILD#xbctl }
-    ref=${ref%% *}
+    if [[ $NODE_DOWNLOADED != 1 || $CLI_DOWNLOADED != 1 ]]; then return 0; fi
     if ! [[ "$ref" =~ ^[0-9a-f]{40}$ ]]; then
         return
     fi
     local url="https://raw.githubusercontent.com/devilsx-cli/Xboard-Node/${ref}/install.sh"
     if ! curl -fsSL "$url" -o "$TMP_DIR/menu.sh" || ! "$BASH" -n "$TMP_DIR/menu.sh"; then
         rm -f -- "$TMP_DIR/menu.sh"
+        if [[ $RELEASE_VERSION == "$PREVIEW_RELEASE" ]]; then
+            log_error "开发版缺少对应提交的菜单脚本，已取消。"; exit 1
+        fi
         log_warn '当前发布未提供可用的菜单脚本，将继续使用本地菜单。'
     fi
 }
@@ -747,6 +794,9 @@ backup_existing_state() {
     fi
     if [ -x "$CLI_PATH" ]; then
         cp -p "$CLI_PATH" "$backup/xbctl"
+    fi
+    if [ -f "$INSTALLER_COPY_PATH" ]; then
+        cp -p "$INSTALLER_COPY_PATH" "$backup/menu.sh"
     fi
     if [ -f "$CONFIG_FILE" ]; then
         cp -p "$CONFIG_FILE" "$backup/config.yml"
@@ -908,7 +958,7 @@ check_upgrade_health() {
 }
 
 save_menu() {
-    local menu_source="$0"
+    local menu_source="${BASH_SOURCE[0]:-$0}"
     if [ -f "$TMP_DIR/menu.sh" ]; then
         menu_source="$TMP_DIR/menu.sh"
     fi
@@ -1345,7 +1395,10 @@ redraw_menu_screen() {
 run_menu_action() {
     local status=0
     redraw_menu_screen
-    "$BASH" "$0" "$1" --interactive || status=$?
+    local args=("$1" --interactive)
+    if [[ -n $CHANNEL ]]; then args+=("$CHANNEL");
+    elif [[ $RELEASE_VERSION != "$DEFAULT_RELEASE_VERSION" ]]; then args+=(--version "$RELEASE_VERSION"); fi
+    "$BASH" "$0" "${args[@]}" || status=$?
     if [ "$1" = uninstall ]; then
         case "$status" in
             0) return 1 ;;  # Leave the menu before trying to run a removed script.
@@ -1472,6 +1525,11 @@ perform_menu() {
     while true; do
         redraw_menu_screen
         printf '\n%bXboard-Node 后端管理%b\n' "$CYAN$BOLD" "$NC"
+        if [[ $RELEASE_VERSION == "$PREVIEW_RELEASE" ]]; then
+            printf '安装/更新目标：开发增强版 (dev)\n'
+        else
+            printf '安装/更新目标：现用版（stable 标签）\n'
+        fi
         cat <<'MENU'
 ────────────────────────────────
   1. 安装
