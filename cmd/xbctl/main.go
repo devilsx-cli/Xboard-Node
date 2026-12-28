@@ -34,8 +34,8 @@ const (
 	defaultInstallRoot     = "/etc/xboard-node"
 	defaultMenuPath        = defaultInstallRoot + "/menu.sh"
 	downloadBase           = "https://github.com/devilsx-cli/Xboard-Node/releases"
-	defaultReleaseVersion  = "dev" // Historical tag; only an explicit dev channel selects the preview.
-	previewReleaseVersion  = "dx-1.15.0-dev"
+	defaultReleaseVersion  = "stable"
+	previewReleaseVersion  = "dev"
 	legacyBuild            = "743d3d4716f1a27a23cfc444283f5b05b097c76d (built 2026-12-06T15:14:19Z)"
 )
 
@@ -234,7 +234,7 @@ func printUsage() {
   xbctl bind remove-node --panel URL --node-id ID
   xbctl bind remove-machine --panel URL --machine-id ID
   xbctl upgrade [stable|dev] or xbctl upgrade --version VERSION
-    default / stable: original dev tag; explicit dev: ` + previewReleaseVersion + `
+    default / stable: stable release; explicit dev: ` + previewReleaseVersion + `
   xbctl uninstall [--purge] [--yes]
   xbctl version
 
@@ -410,7 +410,7 @@ func runBindAdd(mode string, args []string) error {
 	return nil
 }
 
-// Channel names and literal release tags have different meanings for dev.
+// Channel names match release tags.
 func upgradeTag(args []string) (string, error) {
 	switch {
 	case len(args) == 0 || (len(args) == 1 && args[0] == "stable"):

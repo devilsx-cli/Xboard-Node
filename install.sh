@@ -25,10 +25,10 @@ DEFAULT_HEALTH_PORT=65530
 DEFAULT_KERNEL="singbox"
 DEFAULT_MODE="node"
 DEFAULT_ACTION="install"
-# The legacy tag dev belongs to the existing deployment. Never republish it here.
-DEFAULT_RELEASE_VERSION="dev"
+# Default to the frozen maintenance release.
+DEFAULT_RELEASE_VERSION="stable"
 LEGACY_BUILD="743d3d4716f1a27a23cfc444283f5b05b097c76d (built 2026-12-06T15:14:19Z)"
-PREVIEW_RELEASE="dx-1.15.0-dev"
+PREVIEW_RELEASE="dev"
 CHANNEL=""
 DEFAULT_LOG_LEVEL="info"
 DEFAULT_KERNEL_LOG_LEVEL="warn"
@@ -248,9 +248,9 @@ usage() {
     --node-type, -T     Explicit node type for node mode
     --name             配置显示名称，留空生成随机五位数
     --kernel, -k        singbox or xray (default: singbox)
-    dev                 开发增强版（发布标签 dx-1.15.0-dev）
-    stable              现用版（默认，原发布标签 dev）
-    --version           Explicit release tag (dev is the legacy tag) or latest
+    dev                 开发增强版（发布标签 dev）
+    stable              现用版（默认，发布标签 stable）
+    --version           Explicit release tag (dev selects preview) or latest
     --binary            Use a local xboard-node binary path instead of downloading
     --xbctl-binary      Use a local xbctl binary path instead of downloading
     --health-port       Local health port (default: 65530, use 0 to disable)
@@ -383,7 +383,7 @@ parse_args() {
         *) ;;
     esac
 
-    # A literal --version dev means the original release; the dev *channel* is opt-in.
+    # Both forms use the same release tag.
     if [[ $RELEASE_VERSION == stable ]]; then RELEASE_VERSION=$DEFAULT_RELEASE_VERSION; fi
     if [[ ( -n $BINARY_SOURCE && -z $CLI_BINARY_SOURCE ) || ( -z $BINARY_SOURCE && -n $CLI_BINARY_SOURCE ) ]]; then
         log_error "本地文件必须同时提供 --binary 和 --xbctl-binary。"; exit 1
@@ -1526,9 +1526,9 @@ perform_menu() {
         redraw_menu_screen
         printf '\n%bXboard-Node 后端管理%b\n' "$CYAN$BOLD" "$NC"
         if [[ $RELEASE_VERSION == "$PREVIEW_RELEASE" ]]; then
-            printf '安装/更新目标：开发增强版 (dx-1.15.0-dev)\n'
+            printf '安装/更新目标：开发增强版 (dev)\n'
         else
-            printf '安装/更新目标：现用版（原 dev 标签）\n'
+            printf '安装/更新目标：现用版（stable 标签）\n'
         fi
         cat <<'MENU'
 ────────────────────────────────

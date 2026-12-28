@@ -15,14 +15,14 @@ func TestUpgradeHelp(t *testing.T) {
 	cmd := exec.Command(os.Args[0], "-test.run=^TestUpgradeHelp$")
 	cmd.Env = append(os.Environ(), "XB_HELP_TEST=yes")
 	out, err := cmd.CombinedOutput()
-	if err != nil || !strings.Contains(string(out), "upgrade [stable|dev]") || !strings.Contains(string(out), "dx-1.15.0-dev") {
+	if err != nil || !strings.Contains(string(out), "upgrade [stable|dev]") || !strings.Contains(string(out), "explicit dev: dev") {
 		t.Fatal("missing upgrade channels")
 	}
 }
 
 func TestReleaseDefaults(t *testing.T) {
-	if defaultReleaseVersion != "dev" {
-		t.Fatalf("default release must stay on the original dev tag, got %s", defaultReleaseVersion)
+	if defaultReleaseVersion != "stable" {
+		t.Fatalf("default release must stay on the stable tag, got %s", defaultReleaseVersion)
 	}
 }
 
@@ -31,9 +31,9 @@ func TestUpgradeTag(t *testing.T) {
 		args []string
 		want string
 	}{
-		{nil, "dev"}, {[]string{"stable"}, "dev"}, {[]string{"dev"}, "dx-1.15.0-dev"},
-		{[]string{"--version", "dev"}, "dev"}, {[]string{"--version", "stable"}, "dev"},
-		{[]string{"--version", "dx-1.15.0-dev"}, "dx-1.15.0-dev"},
+		{nil, "stable"}, {[]string{"stable"}, "stable"}, {[]string{"dev"}, "dev"},
+		{[]string{"--version", "dev"}, "dev"}, {[]string{"--version", "stable"}, "stable"},
+		{[]string{"--version", "v1.13"}, "v1.13"},
 		{[]string{"stable", "dev"}, ""}, {[]string{"deev"}, ""}, {[]string{"--version"}, ""},
 	} {
 		got, err := upgradeTag(tc.args)

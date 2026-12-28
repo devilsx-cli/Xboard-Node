@@ -32,8 +32,8 @@ change() (
  check_upgrade_health(){ if [[ -f $root/reject ]];then rm "$root/reject"; return 1; fi; }
  curl(){
   case "$2" in
-    */download/dev/*) cp "$assets/original/${2##*/}" "$4";;
-    */download/dx-1.15.0-dev/*) cp "$assets/candidate/${2##*/}" "$4";;
+    */download/stable/*) cp "$assets/original/${2##*/}" "$4";;
+    */download/dev/*) cp "$assets/candidate/${2##*/}" "$4";;
     */install.sh) cp ./install.sh "$4";;
     *) return 1;;
   esac
