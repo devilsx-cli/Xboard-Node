@@ -358,9 +358,7 @@ var ss2022Methods = map[string]ss2022Config{
 }
 
 func ss2022UserKey(uuid string, size int) string {
-	key := make([]byte, size)
-	copy(key, uuid)
-	return base64.StdEncoding.EncodeToString(key)
+	return model.SS2022UserKey(uuid, size)
 }
 
 func buildShadowsocks(base M, nc *model.NodeSpec, users []model.UserSpec) M {

@@ -43,6 +43,10 @@ type userStats struct {
 // addConn registers a new connection from sourceIP.
 func (u *userStats) addConn(sourceIP string) {
 	u.mu.Lock()
+	// Allocate on first use and reuse across reconnects.
+	if u.ips == nil {
+		u.ips = make(map[string]int)
+	}
 	u.connCount++
 	u.ips[sourceIP]++
 	u.mu.Unlock()
@@ -125,7 +129,8 @@ type ConnTracker struct {
 	connMap           map[uint64]connectionRef
 	connectionsByUUID map[string]map[uint64]struct{}
 
-	idCounter atomic.Uint64
+	guardSS2022 atomic.Bool
+	idCounter   atomic.Uint64
 	// Size periodic snapshots for users with recorded traffic.
 	lastTrafficSize atomic.Int64
 
@@ -182,7 +187,7 @@ func (t *ConnTracker) SetUserMap(m map[string]int, managedInbound string) {
 	t.managedInbound = managedInbound
 	for _, uid := range m {
 		if _, ok := t.users[uid]; !ok {
-			t.users[uid] = &userStats{ips: make(map[string]int)}
+			t.users[uid] = &userStats{}
 		}
 	}
 	t.usersMu.Unlock()
@@ -225,6 +230,12 @@ func (t *ConnTracker) RoutedConnection(
 	metadata adapter.InboundContext,
 	_ adapter.Rule, _ adapter.Outbound,
 ) net.Conn {
+	return t.routedTCP(ctx, conn, metadata, 0)
+}
+
+// Recheck the exact main principal before device admission or debit. The
+// ordinary map may change between resolving a front lease and registering it.
+func (t *ConnTracker) routedTCP(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, expectedUID int) net.Conn {
 	uuid := metadata.User
 	sourceIP := metadata.Source.Addr.String()
 
@@ -232,7 +243,10 @@ func (t *ConnTracker) RoutedConnection(
 	uid := t.uuidMap[uuid]
 	us := t.users[uid]
 	t.usersMu.RUnlock()
-
+	if expectedUID != 0 && (uid != expectedUID || us == nil) {
+		conn.Close()
+		return conn
+	}
 	// Device limit gate-keeping
 	if dlf := t.deviceLimitFunc.Load(); dlf != nil {
 		if limit, hasLimit := (*dlf)(uuid); hasLimit {
@@ -252,6 +266,9 @@ func (t *ConnTracker) RoutedConnection(
 		lim = (*slf)(uuid)
 	}
 
+	if t.guardSS2022.Load() && (metadata.InboundType == "shadowsocks" || metadata.Inbound == "shadowsocks-in") {
+		conn = &ssSession{Conn: conn}
+	}
 	tracked := &trackedConn{
 		Conn:     conn,
 		tracker:  t,
@@ -678,4 +695,43 @@ func (c *trackedPacketConn) UnwrapPacketWriter() (N.PacketWriter, []N.CountFunc)
 
 func (c *trackedPacketConn) Upstream() any           { return c.PacketConn }
 func (c *trackedPacketConn) ReaderReplaceable() bool { return true }
-func (c *trackedPacketConn) WriterReplaceable() bool { return true }
+
+// sing/network unwraps replaceable packet writers before collecting write
+// counters. Keep this layer until UnwrapPacketWriter supplies its callback.
+func (c *trackedPacketConn) WriterReplaceable() bool { return false }
+
+// ssSession serializes teardown with the core's lazy response writer and reader.
+// Interrupt blocked I/O before waiting. Keep full duplex and normal tracker accounting.
+type ssSession struct {
+	net.Conn
+	readMu, writeMu sync.Mutex
+	closing         atomic.Bool
+}
+
+func (c *ssSession) Read(p []byte) (int, error) {
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
+	if c.closing.Load() {
+		return 0, net.ErrClosed
+	}
+	return c.Conn.Read(p)
+}
+func (c *ssSession) Write(p []byte) (int, error) {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if c.closing.Load() {
+		return 0, net.ErrClosed
+	}
+	return c.Conn.Write(p)
+}
+func (c *ssSession) Close() error {
+	if !c.closing.CompareAndSwap(false, true) {
+		return nil
+	}
+	_ = c.Conn.SetDeadline(time.Now())
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
+	return c.Conn.Close()
+}

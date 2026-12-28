@@ -160,9 +160,16 @@ type deviceCursor struct {
 func (s *snapshot) prepareDevices() {
 	s.devices = make(map[int][]string, len(s.aliveIPs))
 	ids := make([]int, 0, len(s.aliveIPs))
+	// One backing array per immutable snapshot, with each user's capacity fenced.
+	total := 0
+	for _, ips := range s.aliveIPs {
+		total += len(ips)
+	}
+	pool := make([]string, total)
 	for uid, ips := range s.aliveIPs {
 		ids = append(ids, uid)
-		list := make([]string, 0, len(ips))
+		list := pool[:0:len(ips)]
+		pool = pool[len(ips):]
 		for ip := range ips {
 			list = append(list, ip)
 		}

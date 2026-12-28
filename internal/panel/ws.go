@@ -26,6 +26,7 @@ const (
 
 // WSEvent is a parsed data event delivered to the service layer.
 type WSEvent struct {
+	Timestamp   int64
 	Type        string
 	Config      *NodeConfig
 	Users       []User
@@ -86,6 +87,7 @@ type syncNodesPayload struct {
 
 // WSClientConfig holds WebSocket client tuning options.
 type WSClientConfig struct {
+	OnDenied         func()
 	StatusInterval   time.Duration
 	HandshakeTimeout time.Duration
 	BackoffInitial   time.Duration
@@ -219,6 +221,9 @@ func (w *WSClient) connect(ctx context.Context) error {
 	if err != nil {
 		if response != nil {
 			response.Body.Close()
+			if w.cfg.OnDenied != nil && deniedStatus(response.StatusCode) {
+				w.cfg.OnDenied()
+			}
 			return fmt.Errorf("dial: HTTP %d: %w", response.StatusCode, err)
 		}
 		return fmt.Errorf("dial: %w", err)
@@ -233,19 +238,17 @@ func (w *WSClient) connect(ctx context.Context) error {
 	var firstMsg wsMessage
 	conn.SetReadDeadline(time.Now().Add(w.cfg.HandshakeTimeout))
 	if err := conn.ReadJSON(&firstMsg); err != nil {
+		w.checkClose(err)
 		return fmt.Errorf("read auth response: %w", err)
 	}
 	conn.SetReadDeadline(time.Time{})
 	nlog.Core().Debug("ws recv", "event", firstMsg.Event)
 
-	if firstMsg.Event == "error" {
-		var errData struct {
-			Message string `json:"message"`
+	if authFailure(firstMsg.Event) {
+		if w.cfg.OnDenied != nil {
+			w.cfg.OnDenied()
 		}
-		if err := json.Unmarshal(firstMsg.Data, &errData); err != nil {
-			return fmt.Errorf("auth failed (unable to parse error: %v)", err)
-		}
-		return fmt.Errorf("auth failed: %s", errData.Message)
+		return fmt.Errorf("ws authorization refused")
 	}
 
 	writeCh := make(chan wsMessage, 16)
@@ -270,6 +273,7 @@ func (w *WSClient) connect(ctx context.Context) error {
 		for {
 			var msg wsMessage
 			if err := conn.ReadJSON(&msg); err != nil {
+				w.checkClose(err)
 				select {
 				case errCh <- err:
 				default:
@@ -277,6 +281,10 @@ func (w *WSClient) connect(ctx context.Context) error {
 				return
 			}
 			nlog.Core().Debug("ws recv", "event", msg.Event)
+			if w.cfg.OnDenied != nil && authFailure(msg.Event) {
+				w.cfg.OnDenied()
+				return
+			}
 			w.handleMessage(msg)
 			if msg.Event == "ping" {
 				select {
@@ -360,12 +368,27 @@ func (w *WSClient) handleMessage(msg wsMessage) {
 func (w *WSClient) handleDataEvent(msg wsMessage) {
 	var event WSEvent
 	event.Type = msg.Event
+	event.Timestamp = msg.Timestamp
 
 	// Helper to unmarshal and decode with weak Typing
 	decodeData := func(data []byte, target interface{}) error {
 		var raw map[string]interface{}
 		if err := json.Unmarshal(data, &raw); err != nil {
 			return err
+		}
+		if w.cfg.OnDenied != nil {
+			if err := (&Client{onDenied: w.cfg.OnDenied}).checkEnvelope(raw["code"], raw["status"], raw["error"], raw["success"], raw["message"]); err != nil {
+				return err
+			}
+			if msg.Event == WSEventSyncUsers || msg.Event == WSEventSyncUserDelta {
+				if _, ok := raw["users"].([]any); !ok {
+					return fmt.Errorf("users must be an array")
+				}
+			}
+
+		}
+		if ts, ok := raw["timestamp"].(float64); ok && ts > 0 {
+			event.Timestamp = int64(ts)
 		}
 		return decodeWeakRaw(raw, target)
 	}
@@ -518,5 +541,18 @@ func (w *WSClient) enqueue(msg wsMessage) {
 	case *writeCh <- msg:
 	default:
 		nlog.Core().Warn("ws write channel full, skipping message", "event", msg.Event)
+	}
+}
+
+func authFailure(event string) bool {
+	switch event {
+	case "error", "auth.error", "auth.failed", "auth.failure", "auth.denied", "auth.revoked", "unauthorized", "forbidden":
+		return true
+	}
+	return false
+}
+func (w *WSClient) checkClose(err error) {
+	if w.cfg.OnDenied != nil && websocket.IsCloseError(err, websocket.ClosePolicyViolation, 4001, 4003, 4401, 4403) {
+		w.cfg.OnDenied()
 	}
 }

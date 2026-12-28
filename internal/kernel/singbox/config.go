@@ -2,7 +2,7 @@ package singbox
 
 import (
 	"crypto/sha256"
-	"encoding/base64"
+
 	"fmt"
 	"net"
 	"net/url"
@@ -526,7 +526,7 @@ func buildInbound(nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert)
 		return buildVLESS(base, nc, users, tc)
 	case "trojan":
 		return buildTrojan(base, nc, users, tc)
-	case "hysteria":
+	case "hysteria", "hysteria2":
 		return buildHysteria(base, nc, users, tc)
 	case "tuic":
 		return buildTUIC(base, nc, users, tc)
@@ -586,27 +586,8 @@ func buildShadowsocks(base M, nc *model.NodeSpec, users []model.UserSpec) M {
 	}
 
 	userList := make([]M, len(users))
-	var rawBuf []byte
-	if isSS2022 {
-		rawBuf = make([]byte, ss2022.size)
-	}
-
-	for i := range users {
-		u := &users[i]
-		user := M{
-			"name":     u.UUID,
-			"password": u.UUID,
-		}
-
-		if isSS2022 {
-			// Reuse buffer and clear it to maintain SS2022 key integrity
-			for j := range rawBuf {
-				rawBuf[j] = 0
-			}
-			copy(rawBuf, u.UUID)
-			user["password"] = base64.StdEncoding.EncodeToString(rawBuf)
-		}
-		userList[i] = user
+	for i, u := range users {
+		userList[i] = M{"name": u.UUID, "password": ssPassword(u.UUID, ss2022.size)}
 	}
 	base["users"] = userList
 
@@ -718,7 +699,7 @@ func buildTrojan(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.T
 }
 
 func buildHysteria(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
-	if nc.Version == 2 {
+	if nc.Version == 2 || nc.Protocol == "hysteria2" {
 		base["type"] = "hysteria2"
 
 		userList := make([]M, 0, len(users))
@@ -1097,4 +1078,11 @@ func extractECHInbound(tlsSettings map[string]interface{}) M {
 		nlog.Core().Warn("ECH enabled but no key or key_path provided")
 	}
 	return ech // let sing-box report a clear error if key is missing
+}
+
+func ssPassword(id string, size int) string {
+	if size == 0 {
+		return id
+	}
+	return model.SS2022UserKey(id, size)
 }

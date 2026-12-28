@@ -20,6 +20,7 @@ import (
 	"github.com/cedar2025/xboard-node/internal/config"
 	"github.com/cedar2025/xboard-node/internal/controlplane"
 	"github.com/cedar2025/xboard-node/internal/kernel"
+	"github.com/cedar2025/xboard-node/internal/kernel/dedicated"
 	"github.com/cedar2025/xboard-node/internal/kernel/singbox"
 	"github.com/cedar2025/xboard-node/internal/kernel/xray"
 	"github.com/cedar2025/xboard-node/internal/limiter"
@@ -31,6 +32,7 @@ import (
 )
 
 type Service struct {
+	offline      *continuity
 	cfg          *config.Config
 	source       controlplane.Source
 	sink         controlplane.Sink
@@ -151,7 +153,11 @@ func newService(cfg *config.Config, cp controlplane.ControlPlane) *Service {
 	var k kernel.Kernel
 	switch cfg.Kernel.Type {
 	case "singbox":
-		k = singbox.New(cfg.Kernel)
+		if cfg.Offline != nil {
+			k = singbox.NewForRecovery(cfg.Kernel)
+		} else {
+			k = singbox.New(cfg.Kernel)
+		}
 	case "xray":
 		k = xray.New(cfg.Kernel)
 	default:
@@ -181,22 +187,43 @@ func newService(cfg *config.Config, cp controlplane.ControlPlane) *Service {
 }
 
 func (s *Service) Run(ctx context.Context) error {
+	if fixed := dedicated.From(ctx); fixed.Matches(s.cfg) {
+		return fixed.Run(ctx)
+	} else if fixed != nil {
+		if sb, ok := s.kernel.(*singbox.SingBox); ok {
+			sb.AttachShared(s.cfg, fixed)
+		}
+	}
 	// Start cert manager (handles auto-TLS or manual cert verification)
 	if err := s.cert.Start(ctx); err != nil {
 		return fmt.Errorf("cert manager: %w", err)
 	}
 	defer s.cert.Stop()
 
+	if s.cfg.Offline != nil {
+		if err := s.enableOffline(); err != nil {
+			return err
+		}
+		defer s.closeOffline()
+	}
 	// Handshake: get WS config + initial data in one call
 	if err := s.initialSetup(ctx); err != nil {
 		return fmt.Errorf("initial setup: %w", err)
 	}
 	defer s.kernel.Stop()
+	if s.offline != nil && !s.offline.restored && s.lastConfig != nil {
+		if err := s.saveAuthority(); err != nil {
+			return err
+		}
+	}
 
 	// Set up tickers
 	trackTicker := time.NewTicker(time.Duration(s.cfg.Node.TrackInterval) * time.Second)
 	pushInterval := time.Duration(math.Max(float64(s.pushInterval), 5)) * time.Second
 	pullInterval := time.Duration(s.pullInterval) * time.Second
+	if s.offline != nil {
+		pullInterval = min(pullInterval, s.cfg.Offline.MaxAge/3)
+	}
 	reportTicker := time.NewTicker(pushInterval)
 	pullTicker := time.NewTicker(pullInterval)
 	deviceReportTicker := time.NewTicker(time.Duration(s.cfg.Node.DeviceReportInterval) * time.Second)
@@ -213,10 +240,50 @@ func (s *Service) Run(ctx context.Context) error {
 	defer wsDiscoveryTicker.Stop()
 
 	s.startWSClient(ctx)
-
+	var expiry *time.Timer
+	var deadline <-chan time.Time
+	var denied <-chan struct{}
+	var fresh <-chan reconciliation
+	if s.offline != nil {
+		denied = s.offline.denied
+		fresh = s.offline.result
+		expiry = time.NewTimer(time.Second)
+		defer expiry.Stop()
+	}
 	for {
+		if s.offline != nil && !s.offline.auth.Issued.IsZero() {
+			left := s.leaseLeft()
+			if left <= 0 {
+				nlog.Core().Warn("ordinary authorization expired; waiting for authoritative sync")
+				if err := s.revoke(ctx); err != nil {
+					return err
+				}
+				deadline = nil
+			} else {
+				expiry.Reset(min(left, time.Second))
+				deadline = expiry.C
+			}
+		}
 		select {
+		case <-deadline:
+			continue
+		case <-denied:
+			if err := s.revoke(ctx); err != nil {
+				return err
+			}
+			return fmt.Errorf("panel denied node authorization")
+		case update := <-fresh:
+			s.pullActive.Store(false)
+			if err := s.acceptReconciliation(ctx, update); err != nil {
+				return err
+			}
 		case <-ctx.Done():
+			if s.offline != nil && s.kernel.IsRunning() {
+				// Seal the last sample before any potentially slow final HTTP request.
+				_, _, _ = s.kernel.UpdateUsers([]model.UserSpec{})
+				s.trackAndEnforce(context.WithoutCancel(ctx))
+				s.kernel.Stop()
+			}
 			s.pushReportSync()
 			return nil
 
@@ -230,6 +297,13 @@ func (s *Service) Run(ctx context.Context) error {
 			s.reportDevices()
 
 		case <-pullTicker.C:
+			if s.offline != nil {
+				// Still renew from a complete authoritative pair when WS remains up.
+				if s.wsClient == nil || !s.wsClient.IsConnected() || s.leaseLeft() <= s.cfg.Offline.MaxAge/2 {
+					s.pullViaAPIAsync(ctx)
+				}
+				continue
+			}
 			// When WebSocket is connected, skip REST polling entirely.
 			// Config/user updates arrive via WS push.
 			if s.wsClient != nil && s.wsClient.IsConnected() {
@@ -242,7 +316,11 @@ func (s *Service) Run(ctx context.Context) error {
 			s.applyPullResult(ctx, result)
 
 		case <-wsDiscoveryTicker.C:
-			s.wsDiscovery(ctx)
+			if s.offline != nil {
+				s.reconcileAsync(ctx, true)
+			} else {
+				s.wsDiscovery(ctx)
+			}
 
 		case status := <-s.wsStatusCh:
 			s.handleWSStatus(ctx, status)
@@ -251,7 +329,13 @@ func (s *Service) Run(ctx context.Context) error {
 			s.drainMachineMailbox(ctx)
 
 		case event := <-s.wsEvents:
-			s.handleWSEvent(ctx, event)
+			if s.offline != nil {
+				if err := s.acceptOfflineEvent(ctx, event); err != nil {
+					return err
+				}
+			} else {
+				s.handleWSEvent(ctx, event)
+			}
 		}
 	}
 }
@@ -261,7 +345,7 @@ func (s *Service) initialSetup(ctx context.Context) error {
 	s.kernel.SetSpeedLimitFunc(s.speedTracker.GetLimiter)
 	s.kernel.SetDeviceLimitFunc(s.limiter.GetDeviceLimitByUUID)
 
-	bootstrap, err := s.source.Initial(ctx, s.wsMetrics, s.wsEvents, s.wsStatusCh)
+	bootstrap, err := s.bootstrap(ctx)
 	if err != nil {
 		return err
 	}
@@ -314,6 +398,9 @@ func (s *Service) initialSetup(ctx context.Context) error {
 	s.metricsMu.Unlock()
 	s.lastConfigHash = computeConfigHash(bootstrap.Config)
 	s.updateUserState(bootstrap.Users)
+	if o := s.offline; o != nil && o.restored && o.usage.ConfigHash == s.lastConfigHash {
+		s.speedTracker.RestoreHolds(time.Now(), o.usage.Holds)
+	}
 
 	nlog.Core().Info("initial snapshot ready",
 		"protocol", bootstrap.Config.Protocol,
@@ -604,6 +691,10 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 // pullViaAPIAsync fetches config/users from the panel API in a background
 // goroutine and sends the result to pullResults for the main goroutine to apply.
 func (s *Service) pullViaAPIAsync(ctx context.Context) {
+	if s.offline != nil {
+		s.reconcileAsync(ctx, false)
+		return
+	}
 	if !s.source.SupportsPolling() {
 		return
 	}
@@ -721,6 +812,11 @@ func (s *Service) restoreUserState(users []model.UserSpec, hash string) {
 	s.lastUsers = append([]model.UserSpec(nil), users...)
 	s.metricsMu.Unlock()
 	s.lastUserHash = hash
+	// The control plane may have cached the rejected response's ETag. A 304
+	// must not prevent retrying the same user snapshot after rollback.
+	if src, ok := s.source.(interface{ ResetUserETag() }); ok {
+		src.ResetUserETag()
+	}
 }
 
 // startKernel starts (or restarts) the kernel with the given config/users and
@@ -800,22 +896,11 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 		if deltaUsers == nil || len(deltaUsers) == 0 {
 			return
 		}
-		merged := mergeUsers(s.lastUsers, deltaUsers)
-
-		if !s.kernel.IsRunning() {
+		merged, deltaUsers, rotated := mergeUsers(s.lastUsers, deltaUsers)
+		if !s.kernel.IsRunning() || rotated {
 			s.applyUserUpdate(ctx, merged, "")
 			return
 		}
-
-		for _, delta := range deltaUsers {
-			for _, old := range s.lastUsers {
-				if old.ID == delta.ID && old.UUID != delta.UUID {
-					s.applyUserUpdate(ctx, merged, "")
-					return
-				}
-			}
-		}
-
 		prevUsers, prevHash := s.prepareUserState(merged)
 		added, err := s.kernel.AddUsers(deltaUsers)
 		if err != nil {
@@ -861,29 +946,34 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 	}
 }
 
-// mergeUsers overlays deltaUsers onto base (keyed by ID). New users are
-// appended, existing users have their properties overwritten.
-func mergeUsers(base, delta []model.UserSpec) []model.UserSpec {
-	// Handle nil slices
-	if base == nil {
-		base = []model.UserSpec{}
-	}
-	if delta == nil {
-		return base
-	}
-
-	m := make(map[int]model.UserSpec, len(base))
-	for _, u := range base {
-		m[u.ID] = u
-	}
+// Each ID appears once in the kernel delta. Last write wins, while existing
+// users retain their positions. Only index the delta, not the entire panel.
+func mergeUsers(base, delta []model.UserSpec) (merged, unique []model.UserSpec, rotated bool) {
+	idx := make(map[int]int, len(delta))
+	unique = make([]model.UserSpec, 0, len(delta))
 	for _, u := range delta {
-		m[u.ID] = u
+		if pos, ok := idx[u.ID]; ok {
+			unique[pos] = u
+			continue
+		}
+		idx[u.ID] = len(unique)
+		unique = append(unique, u)
 	}
-	out := make([]model.UserSpec, 0, len(m))
-	for _, u := range m {
-		out = append(out, u)
+	merged = make([]model.UserSpec, len(base), len(base)+len(unique))
+	copy(merged, base)
+	for i, old := range base {
+		if j, ok := idx[old.ID]; ok {
+			merged[i] = unique[j]
+			rotated = rotated || old.UUID != unique[j].UUID
+			delete(idx, old.ID)
+		}
 	}
-	return out
+	for _, u := range unique {
+		if _, ok := idx[u.ID]; ok {
+			merged = append(merged, u)
+		}
+	}
+	return
 }
 
 // subtractUsers returns base with all users in delta removed.
@@ -986,6 +1076,9 @@ func (s *Service) trackAndEnforce(ctx context.Context) {
 
 	s.tracker.Process(traffic, aliveIPs, connCount)
 	s.speedTracker.Observe(time.Now(), traffic)
+	if s.offline != nil {
+		s.checkpoint()
+	}
 
 	// Only log stats if there's actual traffic or connections
 	if connCount > 0 || len(traffic) > 0 {
@@ -1037,7 +1130,7 @@ func (s *Service) pushReportSync() {
 		nlog.Core().Warn("failed to push final report", "error", err)
 		return
 	}
-	if hadPending && s.tracker.HasTraffic() {
+	if (s.offline != nil && s.offline.queued()) || (s.offline == nil && hadPending && s.tracker.HasTraffic()) {
 		if err := s.sendReport(); err != nil {
 			nlog.Core().Warn("failed to push final report", "error", err)
 		}
@@ -1046,7 +1139,11 @@ func (s *Service) pushReportSync() {
 
 // sendReport requires pushMu. New usage stays in the tracker while a batch is retried.
 func (s *Service) sendReport() error {
-	if len(s.pendingTraffic) == 0 {
+	if s.offline != nil {
+		if err := s.beginBatch(); err != nil {
+			return err
+		}
+	} else if len(s.pendingTraffic) == 0 {
 		s.pendingTraffic = s.tracker.FlushTraffic()
 		if len(s.pendingTraffic) > 0 {
 			s.pendingReportID = uuid.NewString()
@@ -1078,6 +1175,11 @@ func (s *Service) sendReport() error {
 
 	nlog.ReportPushed(len(s.pendingTraffic), len(online))
 	if s.pendingReportID != "" {
+		if s.offline != nil {
+			if err := s.offline.ackBatch(); err != nil {
+				return err
+			}
+		}
 		s.confirmedReportID = s.pendingReportID
 	}
 	s.pendingReportID = ""

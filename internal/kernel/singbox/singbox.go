@@ -34,7 +34,9 @@ const drainTimeout = 5 * time.Second
 // UpdatableInbound interface, which hot-swaps user credentials without
 // restarting listeners — zero connection disruption.
 type SingBox struct {
-	cfg config.KernelConfig
+	shared         *sharedFront
+	immutableVLESS bool
+	cfg            config.KernelConfig
 
 	mu     sync.RWMutex
 	box    *box.Box
@@ -65,6 +67,13 @@ type SingBox struct {
 
 func New(cfg config.KernelConfig) *SingBox {
 	return &SingBox{cfg: cfg}
+}
+
+// NewForRecovery avoids concurrent reads and writes to sing-vmess's VLESS
+// credential maps. Replace just that inbound on credential changes; existing
+// routed connections stay attached to the same router and accounting tracker.
+func NewForRecovery(cfg config.KernelConfig) *SingBox {
+	return &SingBox{cfg: cfg, immutableVLESS: true}
 }
 
 var _ kernel.Kernel = (*SingBox)(nil)
@@ -106,6 +115,12 @@ func (s *SingBox) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec
 
 	ctx, cancel := context.WithCancel(context.Background())
 	ctx = include.Context(ctx)
+	if s.SharedFrontEnabled(nodeConfig) {
+		if err := s.shared.register(ctx, nodeConfig.Flow, nodeConfig.ListenIP); err != nil {
+			cancel()
+			return err
+		}
+	}
 
 	opts, err := singJSON.UnmarshalExtendedContext[option.Options](ctx, data)
 	if err != nil {
@@ -159,7 +174,9 @@ func (s *SingBox) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec
 	if s.connTracker == nil {
 		s.connTracker = NewConnTracker(0)
 	}
-	s.connTracker.SetUserMap(buildUserMap(users), nodeConfig.Protocol+"-in")
+	_, is2022 := ss2022Methods[nodeConfig.Cipher]
+	s.connTracker.guardSS2022.Store(nodeConfig.Protocol == "shadowsocks" && is2022)
+	s.setTrackerUsers(users)
 	if s.speedLimitFunc != nil {
 		s.connTracker.SetSpeedLimitFunc(s.speedLimitFunc)
 	}
@@ -169,6 +186,11 @@ func (s *SingBox) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec
 
 	s.trackerRegistered = false
 	s.registerTracker(ctx)
+	if s.SharedFrontEnabled(nodeConfig) {
+		s.shared.start()
+	} else {
+		s.shared.stop()
+	}
 
 	// Recycle old instance in background — drain then close.
 	if oldBox != nil {
@@ -283,6 +305,7 @@ func (s *SingBox) Stop() {
 }
 
 func (s *SingBox) stop() {
+	s.shared.stop()
 	if s.box == nil {
 		return
 	}
@@ -451,7 +474,7 @@ func (s *SingBox) UpdateUsers(users []model.UserSpec) (added, removed int, err e
 	if added == 0 && removed == 0 {
 		// Only limits may have changed — update tracker map.
 		if s.connTracker != nil {
-			s.connTracker.SetUserMap(buildUserMap(users), s.nodeConfig.Protocol+"-in")
+			s.setTrackerUsers(users)
 		}
 		s.users = users
 		return 0, 0, nil
@@ -467,6 +490,23 @@ func (s *SingBox) UpdateUsers(users []model.UserSpec) (added, removed int, err e
 // reloadInboundsLocked hot-swaps inbound users using UpdatableInbound.
 // Must be called with s.mu held.
 func (s *SingBox) reloadInboundsLocked(users []model.UserSpec) error {
+	// Only touch the live user table. Custom kernel files may override inbound
+	// options; leave those deployments on the original reconstruction path.
+	if s.cfg.CustomConfig == "" && s.nodeConfig != nil && !(s.immutableVLESS && s.nodeConfig.Protocol == "vless") {
+		im := service.FromContext[adapter.InboundManager](s.ctx)
+		proto := s.nodeConfig.Protocol
+		if im != nil {
+			if existing, ok := im.Get(proto + "-in"); ok && existing.Type() == proto {
+				handled, err := s.updateNativeUsers(existing, users)
+				if handled {
+					if err == nil && s.connTracker != nil {
+						s.setTrackerUsers(users)
+					}
+					return err
+				}
+			}
+		}
+	}
 	cfgMap := buildConfig(s.cfg, s.nodeConfig, users, s.tls)
 	data, err := json.Marshal(cfgMap)
 	if err != nil {
@@ -492,7 +532,8 @@ func (s *SingBox) reloadInboundsLocked(users []model.UserSpec) error {
 
 	for _, inb := range opts.Inbounds {
 		tag := inb.Tag
-		if existing, ok := im.Get(tag); ok && existing.Type() == inb.Type {
+		replace := s.immutableVLESS && inb.Type == "vless" && tag == "vless-in"
+		if existing, ok := im.Get(tag); ok && existing.Type() == inb.Type && !replace {
 			var err error
 			switch v := existing.(type) {
 			case adapter.UpdatableInbound[option.VMessUser]:
@@ -543,7 +584,12 @@ func (s *SingBox) reloadInboundsLocked(users []model.UserSpec) error {
 			nlog.Core().Warn("incremental update failed, recreating inbound", "tag", tag, "error", err)
 		}
 
-		_ = im.Remove(tag)
+		if err := im.Remove(tag); err != nil && replace {
+			return fmt.Errorf("release VLESS inbound: %w", err)
+		}
+		if replace && len(users) == 0 {
+			continue
+		}
 		logger := nopFactory.NewLogger(fmt.Sprintf("inbound/%s[%s]", inb.Type, tag))
 		if err := im.Create(s.ctx, router, logger, tag, inb.Type, inb.Options); err != nil {
 			return fmt.Errorf("recreate inbound %s: %w", tag, err)
@@ -551,7 +597,7 @@ func (s *SingBox) reloadInboundsLocked(users []model.UserSpec) error {
 	}
 
 	if s.connTracker != nil {
-		s.connTracker.SetUserMap(buildUserMap(users), s.nodeConfig.Protocol+"-in")
+		s.setTrackerUsers(users)
 	}
 
 	nlog.Core().Debug("sing-box users hot-swapped", "users", len(users))
@@ -599,4 +645,37 @@ func buildUserMap(users []model.UserSpec) map[string]int {
 		m[u.UUID] = u.ID
 	}
 	return m
+}
+
+// Use the same credentials as cold start. Never tear down a working listener
+// to retry a rejected native update.
+func (s *SingBox) updateNativeUsers(in adapter.Inbound, users []model.UserSpec) (bool, error) {
+	switch s.nodeConfig.Protocol {
+	case "anytls":
+		if v, ok := in.(adapter.UpdatableInbound[option.AnyTLSUser]); ok {
+			entries := make([]option.AnyTLSUser, len(users))
+			for i, u := range users {
+				entries[i] = option.AnyTLSUser{Name: u.UUID, Password: u.UUID}
+			}
+			return true, v.UpdateUsers(entries)
+		}
+	case "vless":
+		if v, ok := in.(adapter.UpdatableInbound[option.VLESSUser]); ok {
+			entries := make([]option.VLESSUser, len(users))
+			for i, u := range users {
+				entries[i] = option.VLESSUser{Name: u.UUID, UUID: u.UUID, Flow: s.nodeConfig.Flow}
+			}
+			return true, v.UpdateUsers(entries)
+		}
+	case "shadowsocks":
+		if v, ok := in.(adapter.UpdatableShadowsocksInbound); ok {
+			entries := make([]option.ShadowsocksUser, len(users))
+			size := ss2022Methods[s.nodeConfig.Cipher].size
+			for i, u := range users {
+				entries[i] = option.ShadowsocksUser{Name: u.UUID, Password: ssPassword(u.UUID, size)}
+			}
+			return true, v.UpdateUsersByOptions(entries)
+		}
+	}
+	return false, nil
 }

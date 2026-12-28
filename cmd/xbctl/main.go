@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -33,7 +34,9 @@ const (
 	defaultInstallRoot     = "/etc/xboard-node"
 	defaultMenuPath        = defaultInstallRoot + "/menu.sh"
 	downloadBase           = "https://github.com/devilsx-cli/Xboard-Node/releases"
-	defaultReleaseVersion  = "dev"
+	defaultReleaseVersion  = "dev" // Historical tag; only an explicit dev channel selects the preview.
+	previewReleaseVersion  = "dx-1.15.0-dev"
+	legacyBuild            = "743d3d4716f1a27a23cfc444283f5b05b097c76d (built 2026-12-06T15:14:19Z)"
 )
 
 var (
@@ -165,7 +168,11 @@ func run(args []string) error {
 		if err != nil {
 			return err
 		}
-		return syscall.Exec(bash, []string{"bash", defaultMenuPath, "menu"}, os.Environ())
+		if len(args) > 2 || (len(args) == 2 && args[1] != "stable" && args[1] != "dev") {
+			return errors.New("usage: xbctl menu [stable|dev]")
+		}
+		menuArgs := append([]string{"bash", defaultMenuPath, "menu"}, args[1:]...)
+		return syscall.Exec(bash, menuArgs, os.Environ())
 	case "status":
 		return runStatus()
 	case "list":
@@ -211,6 +218,7 @@ func printUsage() {
 	fmt.Println(`xbctl commands:
   xbctl help
   xbctl menu
+  xbctl menu [stable|dev]
   xbctl status
   xbctl list [--output text|json]
   xbctl instance list [--output text|json]
@@ -225,7 +233,8 @@ func printUsage() {
   xbctl bind remove <instance-id>
   xbctl bind remove-node --panel URL --node-id ID
   xbctl bind remove-machine --panel URL --machine-id ID
-  xbctl upgrade [--version VERSION]
+  xbctl upgrade [stable|dev] or xbctl upgrade --version VERSION
+    default / stable: original dev tag; explicit dev: ` + previewReleaseVersion + `
   xbctl uninstall [--purge] [--yes]
   xbctl version
 
@@ -401,22 +410,64 @@ func runBindAdd(mode string, args []string) error {
 	return nil
 }
 
+// Channel names and literal release tags have different meanings for dev.
+func upgradeTag(args []string) (string, error) {
+	switch {
+	case len(args) == 0 || (len(args) == 1 && args[0] == "stable"):
+		return defaultReleaseVersion, nil
+	case len(args) == 1 && args[0] == "dev":
+		return previewReleaseVersion, nil
+	case len(args) == 2 && args[0] == "--version" && args[1] != "":
+		if args[1] == "stable" {
+			return defaultReleaseVersion, nil
+		}
+		return args[1], nil
+	default:
+		return "", errors.New("usage: xbctl upgrade [stable|dev] or xbctl upgrade --version VERSION")
+	}
+}
+
+// Only the original, pinned pair may be executed without a local menu.
+func verifyLegacyAsset(path, name string) error {
+	digests := map[string]string{
+		"xbctl-linux-amd64":       "c0498dffcdf8b05486504350f5801b6787efff00e97e29dea509abaebb641cd4",
+		"xbctl-linux-arm64":       "b966a558d16b59ee8b036662356d7f33a79886bc1c06303e097f56f7a026c0ca",
+		"xboard-node-linux-amd64": "b620bd826169762b7711d8fa539258ef00f6c8c074af27a482d159bfdf654062",
+		"xboard-node-linux-arm64": "bf4cc0c0e0424731d91ce9ac2def8854bba2f365c2b174e0ac8adb7b4ca12f96",
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return err
+	}
+	if fmt.Sprintf("%x", h.Sum(nil)) != digests[name] {
+		return fmt.Errorf("original dev digest mismatch: %s", name)
+	}
+	return nil
+}
+
 func runUpgrade(args []string) error {
 	if err := ensureRoot("upgrade"); err != nil {
 		return err
 	}
 
+	tag, err := upgradeTag(args)
+	if err != nil {
+		return err
+	}
 	if fileExists(defaultMenuPath) {
 		return runCommand("bash", append([]string{defaultMenuPath, "upgrade"}, args...)...)
 	}
-
-	version := defaultReleaseVersion
-	for i := 0; i < len(args); i++ {
-		if args[i] == "--version" && i+1 < len(args) {
-			version = args[i+1]
-			i++
-		}
+	// A standalone CLI cannot install or verify a preview menu. Do not silently
+	// change channels or use the single-unit fallback for a requested preview.
+	if tag != defaultReleaseVersion {
+		return errors.New("this release requires the matching install.sh; use bash install.sh upgrade dev for the preview")
 	}
+	version := tag
 
 	arch := runtime.GOARCH
 	if arch != "amd64" && arch != "arm64" {
@@ -444,6 +495,12 @@ func runUpgrade(args []string) error {
 		return fmt.Errorf("download xbctl: %w", err)
 	}
 
+	if err := verifyLegacyAsset(newBinary, "xboard-node-linux-"+arch); err != nil {
+		return cleanupFiles(newBinary, newCLI, err)
+	}
+	if err := verifyLegacyAsset(newCLI, "xbctl-linux-"+arch); err != nil {
+		return cleanupFiles(newBinary, newCLI, err)
+	}
 	if err := os.Chmod(newBinary, 0o755); err != nil {
 		return cleanupFiles(newBinary, newCLI, fmt.Errorf("chmod binary: %w", err))
 	}
@@ -452,10 +509,10 @@ func runUpgrade(args []string) error {
 	}
 
 	// Validate downloaded binaries
-	if out, err := exec.Command(newBinary, "-v").CombinedOutput(); err != nil {
+	if out, err := exec.Command(newBinary, "-v").CombinedOutput(); err != nil || strings.TrimSpace(string(out)) != "xboard-node "+legacyBuild {
 		return cleanupFiles(newBinary, newCLI, fmt.Errorf("binary version check failed: %s", string(out)))
 	}
-	if out, err := exec.Command(newCLI, "version").CombinedOutput(); err != nil {
+	if out, err := exec.Command(newCLI, "version").CombinedOutput(); err != nil || strings.TrimSpace(string(out)) != "xbctl "+legacyBuild {
 		return cleanupFiles(newBinary, newCLI, fmt.Errorf("xbctl version check failed: %s", string(out)))
 	}
 

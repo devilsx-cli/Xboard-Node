@@ -12,21 +12,30 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/cedar2025/xboard-node/internal/nlog"
 	"golang.org/x/term"
 	"gopkg.in/yaml.v3"
 )
 
+// OfflineConfig is opt-in; there is no implicit key or grace period.
+type OfflineConfig struct {
+	MaxAge   time.Duration `yaml:"max_age"`
+	StateDir string        `yaml:"state_dir"`
+	KeyFile  string        `yaml:"key_file"`
+}
+
 type Config struct {
-	InstanceID string `yaml:"-"`
-	Panel   PanelConfig   `yaml:"panel"`
-	Node    NodeConfig    `yaml:"node"`
-	Kernel  KernelConfig  `yaml:"kernel"`
-	Cert    CertConfig    `yaml:"cert"`
-	Log     LogConfig     `yaml:"log"`
-	Runtime RuntimeConfig `yaml:"runtime"`
-	WS      WSConfig      `yaml:"ws"`
+	Offline    *OfflineConfig `yaml:"offline,omitempty"`
+	InstanceID string         `yaml:"-"`
+	Panel      PanelConfig    `yaml:"panel"`
+	Node       NodeConfig     `yaml:"node"`
+	Kernel     KernelConfig   `yaml:"kernel"`
+	Cert       CertConfig     `yaml:"cert"`
+	Log        LogConfig      `yaml:"log"`
+	Runtime    RuntimeConfig  `yaml:"runtime"`
+	WS         WSConfig       `yaml:"ws"`
 	// Standalone enables a local-only node that never contacts the panel.
 	Standalone *StandaloneConfig `yaml:"standalone,omitempty"`
 	// HealthPort enables a lightweight HTTP health-check endpoint on the
@@ -463,6 +472,9 @@ func (c *Config) resolveEnvRefs() {
 // Fields that must be unique per instance (config_dir, cert_dir, instance_id)
 // are intentionally excluded.
 func (c *Config) inheritFrom(parent *Config) {
+	if c.Offline == nil {
+		c.Offline = parent.Offline
+	}
 	// Log
 	if c.Log.Level == "" {
 		c.Log.Level = parent.Log.Level
@@ -704,6 +716,9 @@ func (c *Config) validate() error {
 }
 
 func (c *Config) validateFields(allowCredentialRef bool) error {
+	if err := c.ValidateOffline(); err != nil {
+		return err
+	}
 	if c.IsStandalone() {
 		if err := c.validateStandalone(); err != nil {
 			return err
@@ -917,6 +932,23 @@ func ValidateStartupLayout(instances []*Config) error {
 				}
 			}
 		}
+	}
+	return nil
+}
+
+func (c *Config) ValidateOffline() error {
+	o := c.Offline
+	if o == nil {
+		return nil
+	}
+	if c.IsStandalone() || c.IsMachineMode() || c.Panel.MachineID != 0 {
+		return fmt.Errorf("offline requires ordinary panel mode")
+	}
+	if o.MaxAge < time.Second || o.MaxAge > 24*time.Hour {
+		return fmt.Errorf("offline.max_age must be between 1s and 24h")
+	}
+	if !filepath.IsAbs(o.StateDir) || !filepath.IsAbs(o.KeyFile) {
+		return fmt.Errorf("offline.state_dir and offline.key_file must be absolute paths")
 	}
 	return nil
 }

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net"
 	"net/http"
 	"net/url"
 	"reflect"
@@ -33,6 +34,8 @@ var (
 // When machineID > 0 the client uses machine-level authentication
 // (machine_id + token) instead of the legacy (token + node_type) scheme.
 type Client struct {
+	onDenied   func()
+	claim      func(bool) error
 	baseURL    string
 	token      string
 	nodeID     int
@@ -102,11 +105,20 @@ func (c *Client) Handshake() (*HandshakeResponse, error) {
 			return &HandshakeResponse{}, nil
 		}
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("handshake status %d: %s", resp.StatusCode, body)
+		return nil, &apiStatusError{code: resp.StatusCode, body: string(body)}
 	}
 
 	var hs HandshakeResponse
-	if err := json.NewDecoder(resp.Body).Decode(&hs); err != nil {
+	var raw json.RawMessage
+	if err := decodeOne(resp.Body, &raw); err != nil {
+		return nil, fmt.Errorf("decode handshake: %w", err)
+	}
+	if c.onDenied != nil {
+		if err := c.checkResult(raw, ""); err != nil {
+			return nil, err
+		}
+	}
+	if err := json.Unmarshal(raw, &hs); err != nil {
 		return nil, fmt.Errorf("decode handshake: %w", err)
 	}
 	c.legacyREST.Store(false)
@@ -121,7 +133,13 @@ func (c *Client) Report(reportID, confirmedReportID string, traffic map[int][2]i
 	cpu float64, mem, swap, disk [2]uint64,
 	metrics map[string]interface{},
 ) error {
-	if c.machineID == 0 && c.legacyREST.Load() {
+	legacy := c.machineID == 0 && c.legacyREST.Load()
+	if c.claim != nil && len(traffic) > 0 {
+		if err := c.claim(legacy); err != nil {
+			return err
+		}
+	}
+	if legacy {
 		return c.reportLegacy(traffic, alive, cpu, mem, swap, disk)
 	}
 	payload := make(map[string]interface{})
@@ -197,7 +215,7 @@ func (c *Client) Report(reportID, confirmedReportID string, traffic map[int][2]i
 		payload["metrics"] = smaller
 		err = c.postJSON("/api/v2/server/report", payload)
 	}
-	if c.machineID == 0 && errors.As(err, &responseError) && missingEndpoint(responseError.code) {
+	if c.machineID == 0 && c.claim == nil && errors.As(err, &responseError) && missingEndpoint(responseError.code) {
 		c.legacyREST.Store(true)
 		return c.reportLegacy(traffic, alive, cpu, mem, swap, disk)
 	}
@@ -286,14 +304,19 @@ func (c *Client) GetConfig() (*NodeConfig, error) {
 	}
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("status %d: %s", resp.StatusCode, body)
+		return nil, &apiStatusError{code: resp.StatusCode, body: string(body)}
 	}
 
 	var raw map[string]interface{}
-	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
+	if err := decodeOne(resp.Body, &raw); err != nil {
 		return nil, fmt.Errorf("decode raw config: %w", err)
 	}
 
+	if c.onDenied != nil {
+		if err := c.checkEnvelope(raw["code"], raw["status"], raw["error"], raw["success"], raw["message"]); err != nil {
+			return nil, err
+		}
+	}
 	var cfg NodeConfig
 	// Use mapstructure for weak type conversion (string -> int, bool -> string, etc.)
 	if err := decodeWeakRaw(raw, &cfg); err != nil {
@@ -301,6 +324,15 @@ func (c *Client) GetConfig() (*NodeConfig, error) {
 	}
 
 	// Basic validation
+	if c.onDenied != nil {
+		if cfg.NodeID != 0 && cfg.NodeID != c.nodeID {
+			c.onDenied()
+			return nil, errors.New("config: node identity mismatch")
+		}
+		if cfg.ServerPort < 1 || cfg.ServerPort > 65535 {
+			return nil, errors.New("config: invalid port")
+		}
+	}
 	if cfg.Protocol == "" && c.machineID == 0 && c.legacyREST.Load() {
 		cfg.Protocol = c.nodeType
 	}
@@ -330,12 +362,36 @@ func (c *Client) GetUsers() ([]User, error) {
 	}
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("status %d: %s", resp.StatusCode, body)
+		return nil, &apiStatusError{code: resp.StatusCode, body: string(body)}
 	}
 
-	var usersResp UsersResponse
-	if err := json.NewDecoder(resp.Body).Decode(&usersResp); err != nil {
-		return nil, fmt.Errorf("decode: %w", err)
+	var usersResp struct {
+		UsersResponse
+		NodeID  int   `json:"node_id"`
+		Code    any   `json:"code"`
+		Status  any   `json:"status"`
+		Error   any   `json:"error"`
+		Message any   `json:"message"`
+		Success *bool `json:"success"`
+	}
+	if err := decodeOne(resp.Body, &usersResp); err != nil {
+		return nil, fmt.Errorf("decode users: %w", err)
+	}
+	if c.onDenied != nil && usersResp.NodeID != 0 && usersResp.NodeID != c.nodeID {
+		c.onDenied()
+		return nil, errors.New("users: node identity mismatch")
+	}
+	if c.onDenied != nil {
+		var success any
+		if usersResp.Success != nil {
+			success = *usersResp.Success
+		}
+		if err := c.checkEnvelope(usersResp.Code, usersResp.Status, usersResp.Error, success, usersResp.Message); err != nil {
+			return nil, err
+		}
+	}
+	if usersResp.Users == nil || failedEnvelope(usersResp.Error, usersResp.Success) {
+		return nil, errors.New("invalid user response")
 	}
 
 	if etag := resp.Header.Get("ETag"); etag != "" {
@@ -468,7 +524,7 @@ type apiStatusError struct {
 }
 
 func (e *apiStatusError) Error() string {
-	return fmt.Sprintf("status %d: %s", e.code, e.body)
+	return fmt.Sprintf("status %d", e.code)
 }
 
 // postJSON authenticates v2 requests in the body and v1 requests in the URL.
@@ -491,6 +547,21 @@ func (c *Client) postJSON(path string, payload map[string]interface{}) error {
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return &apiStatusError{code: resp.StatusCode, body: string(respBody)}
+	}
+	if c.onDenied != nil && resp.StatusCode != http.StatusNoContent {
+		data, err := io.ReadAll(io.LimitReader(resp.Body, (1<<20)+1))
+		if err != nil {
+			return err
+		}
+		if len(data) > 1<<20 {
+			return errors.New("oversized report acknowledgement")
+		}
+		if len(data) > 0 {
+			id, _ := payload["report_id"].(string)
+			if err := c.checkResult(data, id); err != nil {
+				return err
+			}
+		}
 	}
 	c.apiSuccess.Add(1)
 	return nil
@@ -537,6 +608,9 @@ func (c *Client) doRequest(method, path string, body []byte, ifNoneMatch string)
 		return nil, err
 	}
 
+	if c.onDenied != nil && (deniedStatus(resp.StatusCode) || (resp.StatusCode == 404 && (path == c.userPath() || path == c.configPath()))) {
+		c.onDenied()
+	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 400 {
 		c.apiSuccess.Add(1)
 	} else {
@@ -566,4 +640,102 @@ func (c *Client) SnapshotMetrics() APIMetrics {
 		Success: c.apiSuccess.Load(),
 		Failure: c.apiFailure.Load(),
 	}
+}
+
+func failedEnvelope(problem any, success *bool) bool {
+	return (success != nil && !*success) || (problem != nil && problem != false && problem != "")
+}
+
+func decodeOne(r io.Reader, value any) error {
+	d := json.NewDecoder(r)
+	if err := d.Decode(value); err != nil {
+		return err
+	}
+	if d.Decode(new(json.RawMessage)) != io.EOF {
+		return errors.New("trailing JSON")
+	}
+	return nil
+}
+
+// Unavailable deliberately excludes TLS verification, client errors, malformed
+// responses and configuration validation failures. None proves an outage.
+func Unavailable(err error) bool {
+	var status *apiStatusError
+	if errors.As(err, &status) {
+		return status.code == 408 || status.code == 429 || status.code >= 500
+	}
+	var op *net.OpError
+	var timeout net.Error
+	return errors.As(err, &op) || (errors.As(err, &timeout) && timeout.Timeout()) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+}
+
+func deniedStatus(code int) bool {
+	switch code {
+	case 400, 401, 403, 410, 419, 422:
+		return true
+	}
+	return false
+}
+
+// Guard is installed once before starting an opt-in ordinary node. Never
+// redirect credential-bearing requests or treat gateway HTML as authority.
+func (c *Client) Guard(denied func(), claim func(bool) error) {
+	c.claim = claim
+	c.onDenied = denied
+	c.httpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+}
+
+func (c *Client) checkResult(data []byte, reportID string) error {
+	var raw map[string]any
+	if err := json.Unmarshal(data, &raw); err != nil || raw == nil {
+		return errors.New("invalid panel acknowledgement")
+	}
+	if err := c.checkEnvelope(raw["code"], raw["status"], raw["error"], raw["success"], raw["message"]); err != nil {
+		return err
+	}
+	if id := raw["node_id"]; id != nil && fmt.Sprint(id) != "0" && fmt.Sprint(id) != strconv.Itoa(c.nodeID) {
+		c.onDenied()
+		return errors.New("panel acknowledgement: node identity mismatch")
+	}
+	// Old servers acknowledge by HTTP status alone. An explicit report
+	// receipt, when present, must belong to the frozen batch being sent.
+	if receipt, ok := raw["report_id"]; ok && reportID != "" && receipt != reportID {
+		return errors.New("panel acknowledgement: unrelated report")
+	}
+	if raw["data"] == false || raw["ok"] == false {
+		return errors.New("negative panel acknowledgement")
+	}
+	return nil
+}
+
+// Some panels encode an authentication failure in an HTTP 200 error
+// object rather than the status. Match explicit signals, not substrings
+// of arbitrary gateway errors or free-form messages.
+func (c *Client) checkEnvelope(code, status, problem, success, message any) error {
+	nested, _ := problem.(map[string]any)
+	for _, v := range []any{code, status, problem, message, nested["code"], nested["status"], nested["message"]} {
+		switch v.(type) {
+		case string, float64, int:
+		default:
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(fmt.Sprint(v))) {
+		case "401", "403", "410", "419", "unauthorized", "unauthenticated", "forbidden", "auth.failed", "auth.failure", "auth.error", "auth.denied", "auth.revoked", "invalid token", "invalid node token":
+			c.onDenied()
+			return errors.New("panel authorization denied")
+		}
+	}
+	for _, value := range []any{code, status} {
+		switch strings.ToLower(fmt.Sprint(value)) {
+		case "error", "failed", "fail", "false":
+			return errors.New("negative panel response")
+		}
+		if n, err := strconv.Atoi(fmt.Sprint(value)); err == nil && n >= 400 {
+			return errors.New("panel error response")
+		}
+	}
+	if success == false || failedEnvelope(problem, nil) {
+		return errors.New("negative panel response")
+	}
+	return nil
 }

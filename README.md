@@ -1,6 +1,10 @@
-# Xboard-Node Stable
+# Xboard-Node 开发预发布 · dx-1.15.0-dev
 
-适用于 Xboard 的节点端维护版，支持 sing-box 和 Xray。可通过命令行菜单安装、更新和管理多份节点配置。
+此分支用于测试 sing-box 和 Xray 节点端。**默认仍安装原维护版**（历史标签 `dev`），只有新版安装器的显式 `dev` 通道才选择 `dx-1.15.0-dev`。同名旧分支与旧标签均不切换。
+
+[开发版安装、回退及固定入口前置条件](docs/zh/channels.md) · [普通节点断联配置（默认关闭）](ORDINARY-OFFLINE.md)
+
+以下为原维护版操作：
 
 | 使用场景 | 查看教程 |
 | --- | --- |

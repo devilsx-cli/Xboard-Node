@@ -1,0 +1,255 @@
+package singbox
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"net"
+	"net/netip"
+	"sync/atomic"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/inbound"
+	"github.com/sagernet/sing-box/common/listener"
+	"github.com/sagernet/sing-box/common/tls"
+	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing-box/option"
+	native "github.com/sagernet/sing-box/protocol/vless"
+	vmess "github.com/sagernet/sing-vmess"
+	"github.com/sagernet/sing-vmess/vless"
+	"github.com/sagernet/sing/common/buf"
+	"github.com/sagernet/sing/common/bufio"
+	"github.com/sagernet/sing/common/json/badoption"
+	sm "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/service"
+)
+
+var errSharedDenied = errors.New("shared front: connection rejected")
+
+// Replace just this instance's VLESS constructor. No process-global registration,
+// secondary listener, auxiliary process, or user-controlled outbound is involved.
+func (f *sharedFront) register(ctx context.Context, flow, listenIP string) error {
+	registry, ok := service.FromContext[adapter.InboundRegistry](ctx).(*inbound.Registry)
+	if !ok {
+		return errors.New("shared front: inbound registry unavailable")
+	}
+	inbound.Register(registry, C.TypeVLESS, func(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.VLESSInboundOptions) (adapter.Inbound, error) {
+		if options.Transport != nil || options.TLS == nil || !options.TLS.Enabled || options.TLS.Reality == nil || !options.TLS.Reality.Enabled || int(options.ListenPort) == f.GatewayPort {
+			return nil, errSharedDenied
+		}
+		// buildInbound defaults to ::. Do not widen a private, explicitly
+		// scoped listener when opting it into shared mode.
+		if listenIP != "" {
+			addr, err := netip.ParseAddr(listenIP)
+			if err != nil {
+				return nil, errors.New("shared front: invalid listen address")
+			}
+			options.Listen = (*badoption.Addr)(&addr)
+		}
+		tlsConfig, err := tls.NewServer(ctx, logger, *options.TLS)
+		if err != nil {
+			return nil, err
+		}
+		h := &sharedInbound{Adapter: inbound.NewAdapter(C.TypeVLESS, tag), front: f, ctx: ctx, router: router, logger: logger, tls: tlsConfig, flow: flow}
+		h.listener = listener.New(listener.Options{Context: ctx, Logger: logger, Network: []string{N.NetworkTCP}, Listen: options.ListenOptions, ConnectionHandler: h})
+		// Native authentication is injected *after* the one Reality handshake.
+		// Never start its listener or run its TLS layer a second time.
+		users := options.Users
+		options.TLS = nil
+		options.Users = nil
+		h.plain = options
+		if err = h.UpdateUsers(users); err != nil {
+			h.Close()
+			return nil, err
+		}
+		return h, nil
+	})
+	return nil
+}
+
+type ordinaryAuth struct {
+	handler adapter.TCPInjectableInbound
+	ids     map[uuid.UUID]bool
+}
+
+type sharedInbound struct {
+	inbound.Adapter
+	front    *sharedFront
+	ctx      context.Context
+	router   adapter.Router
+	logger   log.ContextLogger
+	listener *listener.Listener
+	tls      tls.ServerConfig
+	flow     string
+	plain    option.VLESSInboundOptions
+	ordinary atomic.Pointer[ordinaryAuth]
+}
+
+var _ adapter.UpdatableInbound[option.VLESSUser] = (*sharedInbound)(nil)
+
+func (h *sharedInbound) Start(stage adapter.StartStage) error {
+	if stage != adapter.StartStateStart {
+		return nil
+	}
+	if err := h.tls.Start(); err != nil {
+		return err
+	}
+	return h.listener.Start()
+}
+func (h *sharedInbound) Close() error {
+	return errors.Join(h.listener.Close(), h.tls.Close())
+}
+
+// The pinned native service updates separate index/slice maps in place.
+// Publish a complete immutable handler instead; a slow handshake can never
+// observe another user's index. The injected handler owns no live listeners.
+func (h *sharedInbound) UpdateUsers(users []option.VLESSUser) error {
+	opts := h.plain
+	opts.Users = users
+	in, err := native.NewInbound(h.ctx, h.router, h.logger, h.Tag(), opts)
+	if err != nil {
+		return err
+	}
+	handler, ok := in.(adapter.TCPInjectableInbound)
+	if !ok {
+		return errSharedDenied
+	}
+	a := &ordinaryAuth{handler: handler, ids: make(map[uuid.UUID]bool, len(users))}
+	for _, u := range users {
+		a.ids[ordinaryID(u.UUID)] = true
+	}
+	h.ordinary.Store(a)
+	return nil
+}
+
+func (h *sharedInbound) NewConnectionEx(ctx context.Context, raw net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+	conn, err := tls.ServerHandshake(ctx, raw, h.tls)
+	if err != nil {
+		N.CloseOnHandshakeFailure(raw, onClose, errSharedDenied)
+		return
+	}
+	if !h.dispatch(ctx, conn, metadata, onClose) {
+		N.CloseOnHandshakeFailure(conn, onClose, errSharedDenied)
+	}
+}
+
+// Inspect the authenticated transport before any ordinary mux/UoT/router,
+// sniffing, DNS, device, speed or accounting hook can see the connection.
+func (h *sharedInbound) dispatch(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) bool {
+	var header [19 + 255]byte
+	conn.SetReadDeadline(time.Now().Add(4 * time.Second))
+	if _, err := io.ReadFull(conn, header[:18]); err != nil || header[0] != vless.Version {
+		return false
+	}
+	id := uuid.UUID(header[1:17])
+	regular := h.ordinary.Load()
+	lease, reserved := h.front.lookup(id)
+	if !reserved {
+		if !regular.ids[id] {
+			return false
+		}
+		conn.SetReadDeadline(time.Time{})
+		regular.handler.NewConnectionEx(ctx, bufio.NewCachedConn(conn, buf.As(header[:18])), metadata, onClose)
+		return true
+	}
+	if lease == nil || regular.ids[id] {
+		return false
+	}
+	stop := context.AfterFunc(lease, func() { conn.Close() })
+	defer stop()
+	// The command follows variable-length addons. Reject UDP and Mux/XUDP
+	// before the native VLESS parser could start a multiplexed session.
+	end := 18 + int(header[17])
+	if _, err := io.ReadFull(conn, header[18:end+1]); err != nil || header[end] != vmess.CommandTCP {
+		return false
+	}
+	if h.flow == "" && end != 18 || h.flow != "" && !bytes.Equal(header[18:end], append([]byte{10, byte(len(h.flow))}, h.flow...)) {
+		return false
+	}
+	stream := &dedicatedStream{front: h.front, lease: lease, id: id}
+	svc := vless.NewService[uuid.UUID](h.logger, stream)
+	svc.UpdateUsers([]uuid.UUID{id}, []string{id.String()}, []string{h.flow})
+	err := svc.NewConnection(ctx, bufio.NewCachedConn(conn, buf.As(header[:end+1])), metadata.Source, onClose)
+	return err == nil
+}
+
+type dedicatedStream struct {
+	front *sharedFront
+	lease context.Context
+	id    uuid.UUID
+}
+
+func (s *dedicatedStream) NewPacketConnectionEx(_ context.Context, c N.PacketConn, _, _ sm.Socksaddr, onClose N.CloseHandlerFunc) {
+	N.CloseOnHandshakeFailure(c, onClose, errSharedDenied)
+}
+
+func (s *dedicatedStream) NewConnectionEx(_ context.Context, c net.Conn, source, destination sm.Socksaddr, onClose N.CloseHandlerFunc) {
+	defer c.Close()
+	if onClose != nil {
+		defer onClose(nil)
+	}
+	f := s.front
+	f.mu.RLock()
+	g := f.active[s.id]
+	bid := f.assigned[routeKey(s.id)]
+	uid := f.owners[bid]
+	t := f.tracker
+	if g == nil || g.ctx != s.lease || s.lease.Err() != nil || !time.Now().Before(g.until) || uid <= 0 || t == nil {
+		f.mu.RUnlock()
+		return
+	}
+	// A dual debit requires a currently eligible ordinary principal, not just
+	// a UID asserted by the front. Never add a binding UUID to the main map.
+	name := ""
+	for uuid, owner := range f.trackerMap {
+		if owner == uid {
+			if name != "" {
+				f.mu.RUnlock()
+				return
+			}
+			name = uuid
+		}
+	}
+	f.mu.RUnlock()
+	if name == "" {
+		return
+	}
+	ctx, cancel := context.WithCancel(s.lease)
+	defer cancel()
+	tracked, ok := t.routedTCP(ctx, &sharedConn{Conn: c, cancel: cancel}, adapter.InboundContext{Source: source, User: name, Inbound: "vless-in", InboundType: "vless"}, uid).(*trackedConn)
+	if !ok {
+		return
+	}
+	defer tracked.Close()
+	if tracked.us == nil {
+		return
+	}
+	// Register for device gating, live limit, and revocation. Do not read or
+	// write through trackedConn: only the committed payload prefix is debited.
+	f.connections.Add(1)
+	defer f.connections.Add(-1)
+	_ = f.fixed.Shared(ctx, s.id.String(), bid, uid, c, destination, mainMeter{tracked})
+}
+
+type sharedConn struct {
+	net.Conn
+	cancel context.CancelFunc
+}
+
+func (c *sharedConn) Close() error { c.cancel(); return c.Conn.SetDeadline(time.Now()) }
+
+type mainMeter struct{ c *trackedConn }
+
+func (m mainMeter) Wait(ctx context.Context, n int64) error { return waitBytes(ctx, m.c.limiter, n) }
+func (m mainMeter) Count(down bool, n int64) {
+	if down {
+		m.c.us.download.Add(n)
+	} else {
+		m.c.us.upload.Add(n)
+	}
+}

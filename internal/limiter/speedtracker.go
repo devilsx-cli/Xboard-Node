@@ -87,7 +87,13 @@ func (t *SpeedTracker) UpdateBuckets() {
 	t.limiter.mu.RLock()
 	t.mu.Lock()
 	users := make(map[int]*speedUser, len(t.limiter.users))
-	uuids := make(map[string]*rate.Limiter, len(t.limiter.users))
+	// GetLimiter reads under t.mu. Reuse the index, not the buckets it references.
+	uuids := t.byUUID
+	if uuids == nil || len(uuids) > 2*len(t.limiter.users) {
+		uuids = make(map[string]*rate.Limiter, len(t.limiter.users))
+	} else {
+		clear(uuids)
+	}
 	t.limited = 0
 	for id, spec := range t.limiter.users {
 		if spec.UUID == "" {

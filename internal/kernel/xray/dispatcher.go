@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
-	"sort"
+
 	"sync"
 	"sync/atomic"
 	_ "unsafe"
@@ -15,8 +15,12 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/core"
+	"github.com/xtls/xray-core/features/bandwidth"
 	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/transport/pipe"
+	"golang.org/x/time/rate"
 
 	"github.com/cedar2025/xboard-node/internal/nlog"
 )
@@ -50,9 +54,9 @@ func limitDispatcherFactory(ctx context.Context, config interface{}) (interface{
 		return orig, nil
 	}
 	ld := &LimitDispatcher{
-		inner:      orig,
-		innerDisp:  inner,
-		limitedIPs: make(map[string]map[string]int),
+		inner:     orig,
+		innerDisp: inner,
+		activeIPs: make(map[string]map[string]int),
 	}
 	globalLimitDispatcher.Store(ld)
 	nlog.Core().Debug("xray: limit dispatcher installed")
@@ -72,35 +76,14 @@ type LimitDispatcher struct {
 
 	// mu protects routing admission and the set of active links.
 	mu             sync.RWMutex
-	limitedIPs     map[string]map[string]int // email → sourceIP → refcount
+	activeIPs      map[string]map[string]int // email → sourceIP → refcount
 	deviceLimits   map[string]int            // email → max devices
 	emailToUID     map[string]int            // email → panel user ID
 	managedInbound string
 	accounts       map[string]protocol.Account
 	activeLinks    map[string]map[*closeTrackingWriter]struct{}
 
-	// unlimitedIPs: users without device limit — sync.Map for lock-free access.
-	// Each entry is *ipCounter{ips sync.Map}.
-	unlimitedIPs sync.Map // email → *ipCounter
-
 	connCount atomic.Int64 // total active connections tracked by dispatcher
-}
-
-// ipCounter tracks IPs for unlimited users without any lock.
-type ipCounter struct {
-	ips sync.Map // sourceIP → *atomic.Int64 (refcount)
-}
-
-// aliveIPs returns a snapshot of distinct IPs.
-func (ic *ipCounter) aliveIPs() map[string]bool {
-	result := make(map[string]bool)
-	ic.ips.Range(func(key, _ interface{}) bool {
-		if rv, ok := ic.ips.Load(key); ok && rv.(*atomic.Int64).Load() > 0 {
-			result[key.(string)] = true
-		}
-		return true
-	})
-	return result
 }
 
 // ─── routing.Dispatcher ──────────────────────────────────────────────────────
@@ -133,6 +116,20 @@ func (d *LimitDispatcher) DispatchLink(ctx context.Context, dest net.Destination
 
 	if email != "" && !d.trackLink(ctx, link, email, sourceIP, isTCP) {
 		return errors.New("user removed during routing")
+	}
+	// The pinned core throttles both sides of Dispatch(), but WrapLink in
+	// DispatchLink only throttles downstream. Preserve the original link for
+	// teardown and keep mux pipe readers untouched.
+	if email != "" && link.Reader != nil {
+		if _, isPipe := link.Reader.(*pipe.Reader); !isPipe {
+			if inst := core.FromContext(ctx); inst != nil {
+				if bm, ok := inst.GetFeature(bandwidth.ManagerType()).(bandwidth.Manager); ok {
+					if bucket := bm.GetUserLimiter(email); bucket != nil {
+						link = &transport.Link{Reader: &uplinkReader{Reader: link.Reader, ctx: ctx, bucket: bucket}, Writer: link.Writer}
+					}
+				}
+			}
+		}
 	}
 	err = d.innerDisp.DispatchLink(ctx, dest, link)
 	if err != nil && email != "" {
@@ -268,17 +265,10 @@ func (d *LimitDispatcher) closeUser(email string) {
 
 func (d *LimitDispatcher) ResetConns() {
 	d.mu.Lock()
-	d.limitedIPs = make(map[string]map[string]int)
+	d.activeIPs = make(map[string]map[string]int)
 	d.activeLinks = nil
 	d.connCount.Store(0)
 	d.mu.Unlock()
-
-	// Clear unlimited IPs
-	d.unlimitedIPs.Range(func(key, _ interface{}) bool {
-		d.unlimitedIPs.Delete(key)
-		return true
-	})
-
 }
 
 // GetConnectionState returns dispatcher-tracked alive IPs and connection count.
@@ -289,7 +279,7 @@ func (d *LimitDispatcher) GetConnectionState() (aliveIPs map[int]map[string]bool
 	// UpdateLimits replaces this map. It does not mutate a published mapping.
 	emailToUID := d.emailToUID
 
-	for email, ipsMap := range d.limitedIPs {
+	for email, ipsMap := range d.activeIPs {
 		uid := emailToUID[email]
 		if uid == 0 {
 			continue
@@ -304,125 +294,52 @@ func (d *LimitDispatcher) GetConnectionState() (aliveIPs map[int]map[string]bool
 	}
 	d.mu.RUnlock()
 
-	// Collect IPs from unlimited users (lock-free).
-	d.unlimitedIPs.Range(func(key, value interface{}) bool {
-		email := key.(string)
-		uid := emailToUID[email]
-		if uid == 0 {
-			return true
-		}
-		ic := value.(*ipCounter)
-		if ips := ic.aliveIPs(); len(ips) > 0 {
-			// Merge with limited IPs if any
-			if existing, ok := aliveIPs[uid]; ok {
-				for ip := range ips {
-					existing[ip] = true
-				}
-			} else {
-				aliveIPs[uid] = ips
-			}
-		}
-		return true
-	})
-
 	connCount = int(d.connCount.Load())
 	return
 }
 
 // ─── Internal helpers ───────────────────────────────────────────────────────
 
-// checkDeviceLimit enforces per-user device limits.
-// Fast path: unlimited users use lock-free sync.Map.
-// Slow path: limited users use RWMutex with deterministic IP ordering.
+// Keep TCP references across policy changes. UDP checks never reserve slots.
 func (d *LimitDispatcher) checkDeviceLimit(email, sourceIP string, isTCP bool) bool {
-	d.mu.RLock()
-	limit, hasLimit := d.deviceLimits[email]
-	d.mu.RUnlock()
-
-	// Fast path: no device limit — use lock-free sync.Map.
-	if !hasLimit || limit <= 0 {
-		if isTCP {
-			v, exists := d.unlimitedIPs.Load(email)
-			if !exists {
-				v, _ = d.unlimitedIPs.LoadOrStore(email, &ipCounter{})
-			}
-			ic := v.(*ipCounter)
-
-			// Increment IP refcount atomically.
-			rv, _ := ic.ips.LoadOrStore(sourceIP, &atomic.Int64{})
-			rv.(*atomic.Int64).Add(1)
-		}
-		return false
-	}
-
-	// Keep admission and refcount updates atomic with connection cleanup.
 	d.mu.Lock()
 	defer d.mu.Unlock()
-
-	ips := d.limitedIPs[email]
-	if ips == nil {
-		ips = make(map[string]int)
-		d.limitedIPs[email] = ips
-	}
-
-	if ips[sourceIP] > 0 {
-		if isTCP {
-			ips[sourceIP]++
-		}
-		return false
-	}
-
-	if len(ips) < limit {
-		if isTCP {
-			ips[sourceIP]++
-		}
-		return false
-	}
-
-	// Over limit — deterministic: allow lowest IPs lexicographically.
-	ipList := make([]string, 0, len(ips)+1)
-	for ip := range ips {
-		ipList = append(ipList, ip)
-	}
-	ipList = append(ipList, sourceIP)
-	sort.Strings(ipList)
-
-	for i := 0; i < limit && i < len(ipList); i++ {
-		if ipList[i] == sourceIP {
-			if isTCP {
-				ips[sourceIP]++
+	ips := d.activeIPs[email]
+	if limit := d.deviceLimits[email]; limit > 0 && len(ips) >= limit && ips[sourceIP] == 0 {
+		// Preserve lexicographic priority without sorting or allocating a slice.
+		earlier := 0
+		for ip := range ips {
+			if ip < sourceIP {
+				earlier++
+				if earlier == limit {
+					return true
+				}
 			}
-			return false
 		}
 	}
-	return true
+	if isTCP {
+		if ips == nil {
+			ips = make(map[string]int)
+			d.activeIPs[email] = ips
+		}
+		ips[sourceIP]++
+	}
+	return false
 }
-
-// delConn decrements the IP refcount when a connection closes.
 func (d *LimitDispatcher) delConn(email, sourceIP string) {
-	// Check if this is an unlimited user first (lock-free).
-	if v, ok := d.unlimitedIPs.Load(email); ok {
-		ic := v.(*ipCounter)
-		if rv, ok := ic.ips.Load(sourceIP); ok {
-			counter := rv.(*atomic.Int64)
-			if counter.Add(-1) <= 0 {
-				ic.ips.Delete(sourceIP)
-			}
-		}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.releaseIPLocked(email, sourceIP)
+}
+func (d *LimitDispatcher) releaseIPLocked(email, sourceIP string) {
+	ips := d.activeIPs[email]
+	if ips[sourceIP] > 1 {
+		ips[sourceIP]--
 		return
 	}
-
-	// Limited user — use write lock.
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if ips, ok := d.limitedIPs[email]; ok {
-		ips[sourceIP]--
-		if ips[sourceIP] <= 0 {
-			delete(ips, sourceIP)
-		}
-		if len(ips) == 0 {
-			delete(d.limitedIPs, email)
-		}
+	delete(ips, sourceIP)
+	if len(ips) == 0 {
+		delete(d.activeIPs, email)
 	}
 }
 
@@ -442,13 +359,13 @@ func (w *closeTrackingWriter) untrack() {
 	if !w.closed.CompareAndSwap(false, true) || d == nil {
 		return
 	}
-	if w.isTCP {
-		d.delConn(w.email, w.sourceIP)
-	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	links := d.activeLinks[w.email]
 	if _, exists := links[w]; exists {
+		if w.isTCP {
+			d.releaseIPLocked(w.email, w.sourceIP)
+		}
 		delete(links, w)
 		d.connCount.Add(-1)
 		if len(links) == 0 {
@@ -474,3 +391,29 @@ func (w *closeTrackingWriter) Interrupt() {
 	w.untrack()
 	common.Interrupt(w.Writer)
 }
+
+// Share the panel's per-user bucket with the core's downstream writer.
+type uplinkReader struct {
+	buf.Reader
+	ctx    context.Context
+	bucket *rate.Limiter
+}
+
+func (r *uplinkReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
+	mb, err := r.Reader.ReadMultiBuffer()
+	for left := int(mb.Len()); left > 0; {
+		n := min(left, r.bucket.Burst())
+		if n <= 0 {
+			buf.ReleaseMulti(mb)
+			return nil, errors.New("invalid bandwidth burst")
+		}
+		if wait := r.bucket.WaitN(r.ctx, n); wait != nil {
+			buf.ReleaseMulti(mb)
+			return nil, wait
+		}
+		left -= n
+	}
+	return mb, err
+}
+func (r *uplinkReader) Interrupt()   { common.Interrupt(r.Reader) }
+func (r *uplinkReader) Close() error { return common.Close(r.Reader) }

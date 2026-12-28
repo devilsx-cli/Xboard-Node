@@ -16,6 +16,7 @@ const (
 )
 
 type Event struct {
+	Timestamp   int64
 	Type        EventType
 	Config      *model.NodeSpec
 	Users       []model.UserSpec

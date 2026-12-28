@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/cedar2025/xboard-node/internal/config"
+	"github.com/cedar2025/xboard-node/internal/kernel/dedicated"
 	"github.com/cedar2025/xboard-node/internal/machine"
 	"github.com/cedar2025/xboard-node/internal/nlog"
 	"github.com/cedar2025/xboard-node/internal/service"
@@ -113,7 +114,7 @@ func runWithReload(initialRoot *config.RootConfig, configPath string) {
 			nlog.Core().Warn("config watcher unavailable, hot-reload disabled", "error", err)
 		}
 
-		go func() {
+		go func(ctx context.Context) {
 			select {
 			case sig := <-sigCh:
 				nlog.Core().Info(fmt.Sprintf("received %v, shutting down...", sig))
@@ -129,7 +130,7 @@ func runWithReload(initialRoot *config.RootConfig, configPath string) {
 				}
 			case <-ctx.Done():
 			}
-		}()
+		}(ctx)
 
 		instances, err := root.NormalizeInstances()
 		if err != nil {
@@ -141,6 +142,11 @@ func runWithReload(initialRoot *config.RootConfig, configPath string) {
 			os.Exit(1)
 		}
 
+		ctx, err = dedicated.Bind(ctx, instances)
+		if err != nil {
+			nlog.Core().Error("invalid private fixed pairing; refusing ambiguous startup")
+			os.Exit(1)
+		}
 		if instances[0].HealthPort != healthPort {
 			if healthSrv != nil {
 				healthSrv.Close()
