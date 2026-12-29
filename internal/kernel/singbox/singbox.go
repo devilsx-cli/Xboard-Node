@@ -188,7 +188,7 @@ func (s *SingBox) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec
 	s.trackerRegistered = false
 	s.registerTracker(ctx)
 	if s.SharedFrontEnabled(nodeConfig) {
-		s.shared.start(nodeConfig.ServerPort, sink)
+		s.shared.start(nodeConfig.ServerPort, sink, nodeConfig.Flow)
 	} else {
 		s.shared.stop()
 	}

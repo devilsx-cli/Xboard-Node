@@ -232,10 +232,17 @@ func (m *Machine) supervise(ctx context.Context, port int, run func(context.Cont
 		return nil
 	})
 }
-func (m *Machine) RunFront(ctx context.Context, port int, count func() int64, publish Publish, install func(*Runtime)) {
+
+// Use a per-listener copy. The device scope stays native; the signed report
+// and every V4 poll must name exactly the profile that listener enforces.
+func (m Machine) RunFront(ctx context.Context, port int, profile string, count func() int64, publish Publish, install func(*Runtime)) {
 	if m.role != "front" || port < 1 || port > 65535 {
 		return
 	}
+	if profile != m.proto && !(m.proto == "anytls" && profile == "anytls-ech") && !(m.proto == "vless" && profile == "vless-vision") {
+		return
+	}
+	m.proto = profile
 	m.supervise(ctx, port, func(child context.Context, d decision, key string) {
 		rt := IndependentFront(m.base, d.Gateway, m.node, key, filepath.Join(m.dir, "v4"))
 		if rt == nil {

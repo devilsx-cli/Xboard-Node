@@ -59,11 +59,11 @@ func (s *SingBox) AttachShared(c *config.Config, r *dedicated.Runtime) {
 	s.shared = &sharedFront{sharedConfig: &p, fixed: r}
 }
 
-// No dedicated Vision: pinned VisionConn failed long-lived mixed streams.
-// Leave ordinary Vision on its original unmodified inbound.
+// Vision is negotiated separately, only on an expanded native Machine.
+// Legacy independent and shared controls still require empty flow.
 func (s *SingBox) SharedFrontEnabled(n *model.NodeSpec) bool {
 	if s.shared != nil && s.shared.protocol != "" {
-		return n != nil && n.Protocol == s.shared.protocol && ((n.Protocol == "shadowsocks" && n.Cipher == "2022-blake3-aes-128-gcm" && n.Plugin == "" && n.PluginOpt == "" && n.ServerKey != "") || n.Protocol == "anytls" || (n.Protocol == "vless" && n.TLS == 2 && n.TLSSettings != nil && (n.Decryption == "" || n.Decryption == "none") && n.Flow == "")) && (n.Network == "" || n.Network == "tcp") && n.ServerPort > 0 && !n.GetProxyProtocol() && (n.Multiplex == nil || !n.Multiplex.Enabled)
+		return n != nil && n.Protocol == s.shared.protocol && ((n.Protocol == "shadowsocks" && n.Cipher == "2022-blake3-aes-128-gcm" && n.Plugin == "" && n.PluginOpt == "" && n.ServerKey != "") || n.Protocol == "anytls" || (n.Protocol == "vless" && n.TLS == 2 && n.TLSSettings != nil && (n.Decryption == "" || n.Decryption == "none") && (n.Flow == "" || (s.shared.machine != nil && n.Flow == "xtls-rprx-vision")))) && (n.Network == "" || n.Network == "tcp") && n.ServerPort > 0 && !n.GetProxyProtocol() && (n.Multiplex == nil || !n.Multiplex.Enabled)
 	}
 	return s.shared != nil && n != nil && n.Protocol == "vless" && (n.Network == "" || n.Network == "tcp") && n.TLS == 2 && n.TLSSettings != nil && (n.Decryption == "" || n.Decryption == "none") && n.Flow == "" && n.ServerPort > 0 && n.ServerPort != s.shared.GatewayPort && !n.GetProxyProtocol() && (n.Multiplex == nil || !n.Multiplex.Enabled)
 }

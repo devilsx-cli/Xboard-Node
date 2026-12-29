@@ -59,7 +59,7 @@ func TestNativeMachineConsent(t *testing.T) {
 			t.Fatal("compatible expanded machine has no consent channel")
 		}
 		f := s.shared
-		f.start(25876, nil)
+		f.start(25876, nil, "")
 		defer f.stop()
 		select {
 		case dig := <-seen:

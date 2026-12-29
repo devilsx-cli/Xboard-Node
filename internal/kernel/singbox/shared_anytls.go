@@ -47,7 +47,7 @@ func (f *sharedFront) registerAny(ctx context.Context, listenIP string, sink *ro
 		if err != nil {
 			return nil, err
 		}
-		h := &anyInbound{Adapter: inbound.NewAdapter(C.TypeAnyTLS, tag), front: f, tls: server, logger: logger, router: uot.NewRouter(router, logger), padding: padding.DefaultPaddingScheme}
+		h := &anyInbound{Adapter: inbound.NewAdapter(C.TypeAnyTLS, tag), front: f, tls: server, requireECH: o.TLS.ECH != nil && o.TLS.ECH.Enabled, logger: logger, router: uot.NewRouter(router, logger), padding: padding.DefaultPaddingScheme}
 		if len(o.PaddingScheme) > 0 {
 			h.padding = []byte(strings.Join(o.PaddingScheme, "\n"))
 		}
@@ -64,16 +64,17 @@ func (f *sharedFront) registerAny(ctx context.Context, listenIP string, sink *ro
 
 type anyInbound struct {
 	inbound.Adapter
-	front    *sharedFront
-	tls      tls.ServerConfig
-	listen   *listener.Listener
-	logger   log.ContextLogger
-	router   adapter.ConnectionRouterEx
-	padding  []byte
-	mu       sync.Mutex
-	ordinary []option.AnyTLSUser
-	leases   map[uuid.UUID]*sharedLease
-	active   atomic.Pointer[anytls.Service]
+	front      *sharedFront
+	tls        tls.ServerConfig
+	listen     *listener.Listener
+	logger     log.ContextLogger
+	router     adapter.ConnectionRouterEx
+	padding    []byte
+	mu         sync.Mutex
+	requireECH bool
+	ordinary   []option.AnyTLSUser
+	leases     map[uuid.UUID]*sharedLease
+	active     atomic.Pointer[anytls.Service]
 }
 
 var _ adapter.UpdatableInbound[option.AnyTLSUser] = (*anyInbound)(nil)
@@ -124,8 +125,9 @@ func (h *anyInbound) rebuild() error {
 type sessionKey struct{}
 type anySession struct {
 	sync.Once
-	conn net.Conn
-	done context.Context
+	conn        net.Conn
+	done        context.Context
+	echAccepted bool
 }
 
 func (h *anyInbound) NewConnectionEx(ctx context.Context, c net.Conn, m adapter.InboundContext, close N.CloseHandlerFunc) {
@@ -136,7 +138,7 @@ func (h *anyInbound) NewConnectionEx(ctx context.Context, c net.Conn, m adapter.
 	}
 	ctx, cancel := context.WithCancel(adapter.WithContext(ctx, &m))
 	defer cancel()
-	ctx = context.WithValue(ctx, sessionKey{}, &anySession{conn: conn, done: ctx})
+	ctx = context.WithValue(ctx, sessionKey{}, &anySession{conn: conn, done: ctx, echAccepted: conn.ConnectionState().ECHAccepted})
 	if h.active.Load().NewConnection(ctx, conn, m.Source, close) != nil {
 		N.CloseOnHandshakeFailure(conn, close, errSharedDenied)
 	}
@@ -155,6 +157,13 @@ func (a *anyStreams) NewConnectionEx(ctx context.Context, c net.Conn, src, dst s
 	}
 	if stream := a.grants[name]; stream != nil {
 		session := ctx.Value(sessionKey{}).(*anySession)
+		// TLS can legitimately negotiate without ECH for ordinary clients. Never
+		// accept such a session for any stream in the ECH-only binding namespace.
+		if a.h.requireECH && !session.echAccepted {
+			N.CloseOnHandshakeFailure(c, close, errSharedDenied)
+			session.conn.Close()
+			return
+		}
 		session.Do(func() {
 			stop := context.AfterFunc(stream.lease, func() { session.conn.Close() })
 			context.AfterFunc(session.done, func() { stop() })

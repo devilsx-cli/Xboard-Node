@@ -147,14 +147,14 @@ func (h *sharedInbound) NewConnectionEx(ctx context.Context, raw net.Conn, metad
 		N.CloseOnHandshakeFailure(raw, onClose, errSharedDenied)
 		return
 	}
-	if !h.dispatch(ctx, conn, metadata, onClose) {
+	if !h.dispatch(ctx, conn, raw.Close, metadata, onClose) {
 		N.CloseOnHandshakeFailure(conn, onClose, errSharedDenied)
 	}
 }
 
 // Inspect the authenticated transport before any ordinary mux/UoT/router,
 // sniffing, DNS, device, speed or accounting hook can see the connection.
-func (h *sharedInbound) dispatch(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) bool {
+func (h *sharedInbound) dispatch(ctx context.Context, conn net.Conn, closeWire func() error, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) bool {
 	var header [19 + 255]byte
 	conn.SetReadDeadline(time.Now().Add(4 * time.Second))
 	if _, err := io.ReadFull(conn, header[:18]); err != nil || header[0] != vless.Version {
@@ -174,7 +174,22 @@ func (h *sharedInbound) dispatch(ctx context.Context, conn net.Conn, metadata ad
 	if lease == nil || regular.ids[id] {
 		return false
 	}
-	stop := context.AfterFunc(lease, func() { conn.Close() })
+	closeLease := conn.Close
+	if h.flow == vless.FlowVision {
+		// Vision can switch to forwarding the inner TLS records directly.
+		// A close_notify written by the outer Reality wrapper at that point
+		// is not an inner TLS record. Terminate only this dedicated transport
+		// first on withdrawal and completion; still run normal wrapper cleanup.
+		closeLease = closeWire
+		previous := onClose
+		onClose = func(err error) {
+			_ = closeWire()
+			if previous != nil {
+				previous(err)
+			}
+		}
+	}
+	stop := context.AfterFunc(lease, func() { _ = closeLease() })
 	defer stop()
 	// The command follows variable-length addons. Reject UDP and Mux/XUDP
 	// before the native VLESS parser could start a multiplexed session.

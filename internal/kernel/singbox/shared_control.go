@@ -78,7 +78,7 @@ func (f *sharedFront) gatewayID() int {
 	return f.NodeID
 }
 
-func (f *sharedFront) start(port int, sink rosterSink) {
+func (f *sharedFront) start(port int, sink rosterSink, flow string) {
 	if f.protocol != "" {
 		f.stop()
 		f.mu.Lock()
@@ -106,7 +106,13 @@ func (f *sharedFront) start(port int, sink rosterSink) {
 				return f.replace(ctx, &sharedSnapshot{Version: 2, NodeID: f.gatewayID(), FrontID: f.FrontID, Expires: expires, Users: users})
 			}
 			if f.machine != nil {
-				f.machine.RunFront(ctx, port, f.connections.Load, publish, f.auto.Store)
+				profile := f.protocol
+				if h, ok := sink.(*anyInbound); ok && h.requireECH {
+					profile = "anytls-ech"
+				} else if f.protocol == "vless" && flow == "xtls-rprx-vision" {
+					profile = "vless-vision"
+				}
+				f.machine.RunFront(ctx, port, profile, f.connections.Load, publish, f.auto.Store)
 				return
 			}
 			err := f.fixed.RunFront(ctx, f.protocol, port, f.connections.Load, publish)
