@@ -114,7 +114,7 @@ func (r *Runtime) serve(parent context.Context, expected *slot, id string, bid, 
 	}
 	r.mu.RLock()
 	h := r.ids[id]
-	if r.active.Load() == nil || !h.live() || expected != nil && expected != h || h.b.BindingID != bid || h.b.UserID != uid {
+	if (r.c.frontID == 0 && r.active.Load() == nil) || (r.c.frontID != 0 && main == nil) || !h.live() || expected != nil && expected != h || h.b.BindingID != bid || h.b.UserID != uid {
 		r.mu.RUnlock()
 		return rejected
 	}
@@ -128,7 +128,7 @@ func (r *Runtime) serve(parent context.Context, expected *slot, id string, bid, 
 	client.SetReadDeadline(time.Time{})
 	interrupt := context.AfterFunc(ctx, func() { client.SetDeadline(time.Now()) })
 	defer interrupt()
-	if !h.b.meter.available() || !h.live() || ctx.Err() != nil {
+	if !h.b.meter.available(ctx) || !h.live() || ctx.Err() != nil {
 		return rejected
 	}
 	proxy, e := r.dialExit(ctx, h.b)

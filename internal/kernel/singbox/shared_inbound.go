@@ -31,9 +31,29 @@ import (
 
 var errSharedDenied = errors.New("shared front: connection rejected")
 
-// Replace just this instance's VLESS constructor. No process-global registration,
+// The standard generator defaults to ::. Never widen the ordinary address
+// while registering a locally scoped set of authenticated binding identities.
+func sharedListen(options *option.ListenOptions, ip string) error {
+	if ip == "" {
+		return nil
+	}
+	addr, err := netip.ParseAddr(ip)
+	if err != nil || addr.Zone() != "" {
+		return errSharedDenied
+	}
+	options.Listen = (*badoption.Addr)(&addr)
+	return nil
+}
+
+// Replace just this instance's inbound constructor. No process-global registration,
 // secondary listener, auxiliary process, or user-controlled outbound is involved.
-func (f *sharedFront) register(ctx context.Context, flow, listenIP string) error {
+func (f *sharedFront) register(ctx context.Context, flow, listenIP string, sink *rosterSink) error {
+	if f.protocol == "shadowsocks" {
+		return f.registerSS(ctx, listenIP, sink)
+	}
+	if f.protocol == "anytls" {
+		return f.registerAny(ctx, listenIP, sink)
+	}
 	registry, ok := service.FromContext[adapter.InboundRegistry](ctx).(*inbound.Registry)
 	if !ok {
 		return errors.New("shared front: inbound registry unavailable")
@@ -42,14 +62,8 @@ func (f *sharedFront) register(ctx context.Context, flow, listenIP string) error
 		if options.Transport != nil || options.TLS == nil || !options.TLS.Enabled || options.TLS.Reality == nil || !options.TLS.Reality.Enabled || int(options.ListenPort) == f.GatewayPort {
 			return nil, errSharedDenied
 		}
-		// buildInbound defaults to ::. Do not widen a private, explicitly
-		// scoped listener when opting it into shared mode.
-		if listenIP != "" {
-			addr, err := netip.ParseAddr(listenIP)
-			if err != nil {
-				return nil, errors.New("shared front: invalid listen address")
-			}
-			options.Listen = (*badoption.Addr)(&addr)
+		if err := sharedListen(&options.ListenOptions, listenIP); err != nil {
+			return nil, err
 		}
 		tlsConfig, err := tls.NewServer(ctx, logger, *options.TLS)
 		if err != nil {
@@ -221,7 +235,7 @@ func (s *dedicatedStream) NewConnectionEx(_ context.Context, c net.Conn, source,
 	}
 	ctx, cancel := context.WithCancel(s.lease)
 	defer cancel()
-	tracked, ok := t.routedTCP(ctx, &sharedConn{Conn: c, cancel: cancel}, adapter.InboundContext{Source: source, User: name, Inbound: "vless-in", InboundType: "vless"}, uid).(*trackedConn)
+	tracked, ok := t.routedTCP(ctx, &sharedConn{Conn: c, cancel: cancel}, adapter.InboundContext{Source: source, User: name, Inbound: f.kind() + "-in", InboundType: f.kind()}, uid).(*trackedConn)
 	if !ok {
 		return
 	}
@@ -233,6 +247,17 @@ func (s *dedicatedStream) NewConnectionEx(_ context.Context, c net.Conn, source,
 	// write through trackedConn: only the committed payload prefix is debited.
 	f.connections.Add(1)
 	defer f.connections.Add(-1)
+	if f.protocol != "" {
+		rt := f.fixed
+		if f.machine != nil {
+			rt = f.auto.Load()
+			if rt == nil {
+				return
+			}
+		}
+		_ = rt.SharedEpoch(ctx, s.id.String(), bid, uid, g.epoch, c, destination, mainMeter{tracked})
+		return
+	}
 	_ = f.fixed.Shared(ctx, s.id.String(), bid, uid, c, destination, mainMeter{tracked})
 }
 

@@ -76,6 +76,9 @@ func Bind(ctx context.Context, instances []*cfg.Config) (context.Context, error)
 		return ctx, rejected
 	}
 	r := &Runtime{c: c, panel: strings.Split(c.SnapshotURL, "/api/v1/dedicated-exit/snapshot/")[0]}
+	if c.Independent && (os.Getenv("XBOARD_SHARED_FRONT_FILE") != "" || os.Getenv("XBOARD_INDEPENDENT_FRONT_FILE") != "") {
+		return ctx, rejected
+	}
 	if c.v3() {
 		r.listen = os.Getenv("XBOARD_DEDICATED_LISTEN")
 		l, e := netip.ParseAddrPort(r.listen)
@@ -112,7 +115,7 @@ func Bind(ctx context.Context, instances []*cfg.Config) (context.Context, error)
 			r.core = node.Kernel.Type
 		}
 	}
-	if r.core != "singbox" && r.core != "xray" {
+	if r.core != "singbox" && (c.Independent || r.core != "xray") {
 		return ctx, rejected
 	}
 	return context.WithValue(ctx, runtimeKey{}, r), nil

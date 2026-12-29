@@ -17,6 +17,7 @@ import (
 )
 
 type sharedUser struct {
+	epoch     string
 	BindingID int    `json:"binding_id"`
 	UserID    int    `json:"user_id"`
 	UUID      string `json:"uuid"`
@@ -32,15 +33,21 @@ type sharedSnapshot struct {
 }
 
 type sharedLease struct {
-	ctx    context.Context
-	revoke context.CancelFunc
-	until  time.Time
-	timer  *time.Timer
+	gateway int
+	epoch   string
+	ctx     context.Context
+	revoke  context.CancelFunc
+	until   time.Time
+	timer   *time.Timer
 }
 
 // There is one controller per matched kernel, not one per ordinary user or
 // inbound generation. Full configuration reloads must not lose UUID history.
 type sharedFront struct {
+	machine  *dedicated.Machine
+	auto     atomic.Pointer[dedicated.Runtime]
+	protocol string
+	sink     rosterSink
 	*sharedConfig
 	fixed       *dedicated.Runtime
 	connections atomic.Int64
@@ -57,7 +64,27 @@ type sharedFront struct {
 	trackerMap   map[string]int
 }
 
-func (f *sharedFront) start() {
+func (f *sharedFront) kind() string {
+	if f.protocol != "" {
+		return f.protocol
+	}
+	return "vless"
+}
+
+func (f *sharedFront) gatewayID() int {
+	if f.machine != nil {
+		return f.auto.Load().FrontGateway(f.FrontID)
+	}
+	return f.NodeID
+}
+
+func (f *sharedFront) start(port int, sink rosterSink) {
+	if f.protocol != "" {
+		f.stop()
+		f.mu.Lock()
+		f.sink = sink
+		f.mu.Unlock()
+	}
 	if f.stopPoll != nil {
 		return
 	}
@@ -67,6 +94,27 @@ func (f *sharedFront) start() {
 	go func() {
 		defer close(f.done)
 		defer f.replace(ctx, nil)
+		if f.protocol != "" {
+			publish := func(expires int64, grants []dedicated.Grant) bool {
+				if grants == nil {
+					return f.replace(ctx, nil)
+				}
+				users := make([]sharedUser, 0, len(grants))
+				for _, g := range grants {
+					users = append(users, sharedUser{BindingID: g.BindingID, UserID: g.UserID, UUID: g.UUID, Expires: g.Expires, epoch: g.Epoch})
+				}
+				return f.replace(ctx, &sharedSnapshot{Version: 2, NodeID: f.gatewayID(), FrontID: f.FrontID, Expires: expires, Users: users})
+			}
+			if f.machine != nil {
+				f.machine.RunFront(ctx, port, f.connections.Load, publish, f.auto.Store)
+				return
+			}
+			err := f.fixed.RunFront(ctx, f.protocol, port, f.connections.Load, publish)
+			if err != nil {
+				nlog.Core().Warn("independent front unavailable; dedicated access denied")
+			}
+			return
+		}
 		syncapi.Poll(ctx, 5*time.Second, func() error {
 			err := f.refreshOnce(ctx)
 			if err != nil && ctx.Err() == nil {
@@ -106,7 +154,8 @@ func (f *sharedFront) refreshOnce(ctx context.Context) error {
 func routeKey(id uuid.UUID) uuid.UUID { id[6], id[7] = 0, 0; return id }
 
 func (f *sharedFront) validate(s *sharedSnapshot, now int64) (map[uuid.UUID]sharedUser, bool) {
-	if s == nil || s.NodeID != f.NodeID || s.FrontID != f.FrontID || s.Version != 2 || s.Expires <= now || s.Expires > now+60 || s.Users == nil {
+	gateway := f.gatewayID()
+	if s == nil || (f.machine != nil && gateway <= 0) || s.NodeID != gateway || s.FrontID != f.FrontID || s.Version != 2 || s.Expires <= now || s.Expires > now+60 || s.Users == nil {
 		return nil, false
 	}
 	users := make(map[uuid.UUID]sharedUser, len(s.Users))
@@ -157,21 +206,26 @@ func (f *sharedFront) replace(ctx context.Context, s *sharedSnapshot) bool {
 		}
 		// Only continuously authorized, identical credentials retain sockets.
 		lease := f.active[id]
-		if lease == nil || !now.Before(lease.until) || lease.ctx.Err() != nil || !lease.timer.Stop() {
-			lease = &sharedLease{}
+		if lease == nil || lease.gateway != s.NodeID || lease.epoch != u.epoch || !now.Before(lease.until) || lease.ctx.Err() != nil || !lease.timer.Stop() {
+			lease = &sharedLease{gateway: s.NodeID, epoch: u.epoch}
 			lease.ctx, lease.revoke = context.WithCancel(ctx)
 		}
 		lease.until = time.Unix(min(s.Expires, u.Expires), 0)
 		lease.timer = time.AfterFunc(time.Until(lease.until), lease.revoke)
 		next[id] = lease
 	}
+	changed := len(f.active) != len(next)
 	for id, old := range f.active {
 		if old != next[id] {
+			changed = true
 			old.timer.Stop()
 			old.revoke()
 		}
 	}
 	f.active = next
+	if changed && f.sink != nil && f.sink.install(next) != nil {
+		ok = false
+	}
 	if refilter {
 		f.syncTrackerLocked()
 	}
@@ -232,5 +286,5 @@ func (f *sharedFront) syncTrackerLocked() {
 			allowed[name] = uid
 		}
 	}
-	f.tracker.SetUserMap(allowed, "vless-in")
+	f.tracker.SetUserMap(allowed, f.kind()+"-in")
 }

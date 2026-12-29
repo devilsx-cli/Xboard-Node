@@ -32,6 +32,7 @@ import (
 )
 
 type Service struct {
+	fixedStop    func()
 	offline      *continuity
 	cfg          *config.Config
 	source       controlplane.Source
@@ -189,10 +190,8 @@ func newService(cfg *config.Config, cp controlplane.ControlPlane) *Service {
 func (s *Service) Run(ctx context.Context) error {
 	if fixed := dedicated.From(ctx); fixed.Matches(s.cfg) {
 		return fixed.Run(ctx)
-	} else if fixed != nil {
-		if sb, ok := s.kernel.(*singbox.SingBox); ok {
-			sb.AttachShared(s.cfg, fixed)
-		}
+	} else if sb, ok := s.kernel.(*singbox.SingBox); ok {
+		sb.AttachShared(s.cfg, fixed)
 	}
 	// Start cert manager (handles auto-TLS or manual cert verification)
 	if err := s.cert.Start(ctx); err != nil {
@@ -206,6 +205,7 @@ func (s *Service) Run(ctx context.Context) error {
 		}
 		defer s.closeOffline()
 	}
+	defer s.stopMachineFixed()
 	// Handshake: get WS config + initial data in one call
 	if err := s.initialSetup(ctx); err != nil {
 		return fmt.Errorf("initial setup: %w", err)
@@ -412,6 +412,7 @@ func (s *Service) initialSetup(ctx context.Context) error {
 		return err
 	}
 	if len(bootstrap.Users) == 0 {
+		s.idleMachine(ctx)
 		nlog.Core().Warn("no users, kernel will not start until users are available")
 		s.markMailboxReadyAndDrain(ctx)
 		return nil
@@ -822,6 +823,7 @@ func (s *Service) restoreUserState(users []model.UserSpec, hash string) {
 // startKernel starts (or restarts) the kernel with the given config/users and
 // records the successfully applied state. Returns false on error.
 func (s *Service) startKernel(nc *model.NodeSpec, users []model.UserSpec) bool {
+	s.stopMachineFixed()
 	if err := s.kernel.Start(nc, users, s.cert.TLSCert()); err != nil {
 		nlog.Core().Error("failed to start kernel", "error", err)
 		return false
@@ -863,6 +865,7 @@ func (s *Service) applyUserUpdate(ctx context.Context, users []model.UserSpec, n
 		}
 		s.kernel.Stop()
 		s.appliedState.Users = nil
+		s.idleMachine(ctx)
 		return
 	}
 	if !s.kernel.IsRunning() {
@@ -1040,6 +1043,10 @@ func (s *Service) applyConfig(ctx context.Context, candidate *model.NodeSpec, ha
 	s.lastConfig = candidate
 	s.metricsMu.Unlock()
 	s.lastConfigHash = hash
+	if len(s.lastUsers) == 0 {
+		s.stopMachineFixed()
+		s.idleMachine(ctx)
+	}
 	return true
 }
 

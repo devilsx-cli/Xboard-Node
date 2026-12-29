@@ -45,6 +45,9 @@ func userKey(id string) string {
 }
 
 func (r *Runtime) Run(ctx context.Context) error {
+	if r.c.Independent {
+		return r.runIndependent(ctx)
+	}
 	c := r.c
 	book, e := openLedger(c)
 	if e != nil {
@@ -117,10 +120,10 @@ func (r *Runtime) publish(ctx context.Context, s snapshot, key string) error {
 		r.withdraw()
 		return nil
 	}
-	if !validKey(key) || ctx.Err() != nil {
+	if (r.c.frontID == 0 && !validKey(key)) || ctx.Err() != nil {
 		return rejected
 	}
-	if r.base == nil {
+	if r.c.frontID == 0 && r.base == nil {
 		service, e := ss.NewMultiServiceWithPassword[*slot]("2022-blake3-aes-128-gcm", key, 60, r, nil)
 		if e != nil {
 			return rejected
@@ -173,6 +176,9 @@ func (r *Runtime) publish(ctx context.Context, s snapshot, key string) error {
 		users = append(users, h)
 		keys = append(keys, psk)
 	}
+	if r.c.frontID != 0 {
+		return nil
+	} // headless slots, no SS listener
 	if len(users) == 0 {
 		r.active.Store(nil)
 		if r.listener != nil {

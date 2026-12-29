@@ -67,7 +67,7 @@ func (c config) fetch(ctx context.Context) (snapshot, error) {
 }
 
 func (c config) valid() bool {
-	if c.v3() && !c.validV3() {
+	if c.v3() && (!c.validV3() || c.Independent) {
 		return false
 	}
 	if !c.Enabled || c.NodeID <= 0 || !syncapi.Endpoint(c.SnapshotURL) || c.SnapshotKey == "" || strings.ContainsAny(c.PanelToken+c.SnapshotKey, " \t\r\n") {
@@ -79,7 +79,15 @@ func (c config) valid() bool {
 		}
 		u, _ := url.Parse(c.UsageURL)
 		fixed, _ := url.Parse(c.SnapshotURL)
-		if u.Scheme != fixed.Scheme || u.Host != fixed.Host || u.EscapedPath() != "/api/v1/dedicated-exit/usage/"+strconv.Itoa(c.NodeID) {
+		path := "/api/v1/dedicated-exit/usage/" + strconv.Itoa(c.NodeID)
+		if c.Independent {
+			base, ok := strings.CutSuffix(c.UsageURL, path)
+			if !ok || !validBase(base) || !hexID(c.SnapshotKey, 64) {
+				return false
+			}
+			path = u.EscapedPath()
+		}
+		if u.Scheme != fixed.Scheme || u.Host != fixed.Host || u.EscapedPath() != path {
 			return false
 		}
 	}
@@ -172,6 +180,9 @@ func (b binding) limitsValid() bool {
 }
 
 type config struct {
+	Independent    bool `json:"independent_v4,omitempty"`
+	frontID        int
+	base, holder   string
 	OfflineSS2022  bool   `json:"offline_ss2022,omitempty"`
 	OfflineTenant  string `json:"offline_tenant,omitempty"`
 	OfflineSeconds int64  `json:"offline_seconds,omitempty"`

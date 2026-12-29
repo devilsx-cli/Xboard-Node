@@ -115,8 +115,9 @@ func (s *SingBox) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec
 
 	ctx, cancel := context.WithCancel(context.Background())
 	ctx = include.Context(ctx)
+	var sink rosterSink
 	if s.SharedFrontEnabled(nodeConfig) {
-		if err := s.shared.register(ctx, nodeConfig.Flow, nodeConfig.ListenIP); err != nil {
+		if err := s.shared.register(ctx, nodeConfig.Flow, nodeConfig.ListenIP, &sink); err != nil {
 			cancel()
 			return err
 		}
@@ -187,7 +188,7 @@ func (s *SingBox) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec
 	s.trackerRegistered = false
 	s.registerTracker(ctx)
 	if s.SharedFrontEnabled(nodeConfig) {
-		s.shared.start()
+		s.shared.start(nodeConfig.ServerPort, sink)
 	} else {
 		s.shared.stop()
 	}

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/cedar2025/xboard-node/internal/kernel/dedicated/syncapi"
+	"github.com/google/uuid"
 	"github.com/xtls/xray-core/common/buf"
 	"golang.org/x/time/rate"
 )
@@ -34,6 +35,7 @@ type account struct {
 }
 
 type book struct {
+	Holder       string   `json:",omitempty"`
 	Origin       string   `json:",omitempty"`
 	Offline      *v3State `json:",omitempty"`
 	Version      int
@@ -101,6 +103,9 @@ func openLedger(c config) (*ledger, error) {
 		l.state.Origin = credentialKey(c.SnapshotURL)
 	}
 	if fresh {
+		if c.Independent {
+			l.state.Holder = uuid.NewString()
+		}
 		if err := l.save(); err != nil {
 			return nil, rejected
 		}
@@ -147,7 +152,7 @@ func openLedger(c config) (*ledger, error) {
 			}
 			b.Origin = l.state.Origin
 		}
-		if b.Origin != l.state.Origin || b.Offline != nil {
+		if b.Origin != l.state.Origin || b.Offline != nil || (c.Independent && (adopt || uuid.Validate(b.Holder) != nil)) || (!c.Independent && b.Holder != "") {
 			return nil, rejected
 		}
 		l.state = b
@@ -280,11 +285,27 @@ func (l *ledger) newMeter(a *account, speed int64) *meter {
 	return m
 }
 
-func (m *meter) available() bool {
+// A report in flight is not a revocation. Wait without holding the ledger
+// lock, then recheck the same meter, quota, lease and report outcome.
+func (m *meter) available(ctx context.Context) bool {
 	l := m.store
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return m.ready() && m.a.sending == nil
+	for {
+		l.mu.Lock()
+		if ctx.Err() != nil || !m.ready() {
+			l.mu.Unlock()
+			return false
+		}
+		done := m.a.sending
+		l.mu.Unlock()
+		if done == nil {
+			return true
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-done:
+		}
+	}
 }
 
 // Caller holds l.mu. Check time independently of Left: the final paid

@@ -34,10 +34,17 @@ var usageClient = &http.Client{
 }
 
 func (c config) postUsage(ctx context.Context, event usageEvent) (int64, error) {
-	if c.UsageURL == "" || !c.valid() {
+	if c.UsageURL == "" || (!c.Independent && !c.valid()) {
 		return 0, rejected
 	}
-	body, err := json.Marshal(event)
+	var payload any = event
+	if c.Independent {
+		payload = struct {
+			usageEvent
+			Holder string `json:"holder"`
+		}{event, c.holder}
+	}
+	body, err := json.Marshal(payload)
 	if err != nil {
 		return 0, rejected
 	}
@@ -63,7 +70,7 @@ func (c config) postUsage(ctx context.Context, event usageEvent) (int64, error) 
 			Remaining *int64 `json:"remaining_bytes"`
 		} `json:"data"`
 	}
-	if err != nil || len(raw) > 4096 || syncapi.StrictJSON(raw, &ack) != nil || !ack.Data.Accepted || ack.Data.Remaining == nil || *ack.Data.Remaining < -1 {
+	if err != nil || len(raw) > 4096 || syncapi.StrictJSON(raw, &ack) != nil || !ack.Data.Accepted || ack.Data.Remaining == nil || *ack.Data.Remaining < -1 || (c.Independent && (*ack.Data.Remaining < 0 || *ack.Data.Remaining > onlineWindow)) {
 		return 0, rejected
 	}
 	return *ack.Data.Remaining, nil
@@ -102,7 +109,11 @@ func (l *ledger) sendOne(ctx context.Context, c config, a *account) {
 		log.Print("dedicated usage unconfirmed; entitlement suspended")
 		return
 	}
-	if left >= 0 && (a.Left < 0 || left < a.Left) {
+	if c.Independent {
+		// charge waits for the in-flight immutable event. Only the confirmed
+		// prefix may replenish the local sliding budget, never more than its ACK.
+		a.Left = min(left, a.Left+event.Upload+event.Download)
+	} else if left >= 0 && (a.Left < 0 || left < a.Left) {
 		a.Left = left
 	}
 	a.Pending = nil
