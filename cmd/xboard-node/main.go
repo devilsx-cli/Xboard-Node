@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"flag"
 	"fmt"
 	"net"
@@ -30,7 +29,6 @@ var (
 func main() {
 	configPath := flag.String("c", "config.yml", "config file path")
 	showVersion := flag.Bool("v", false, "show version")
-	public := flag.Bool("dx-public", false, "export ordinary public identities for a trusted deployment controller and exit")
 	flag.Parse()
 
 	if *showVersion {
@@ -38,38 +36,16 @@ func main() {
 		os.Exit(0)
 	}
 
-	load := config.LoadRoot
-	if *public {
-		// Match xbctl's offline reader: validate references, never resolve or
-		// pass a service credential to a one-shot public identity command.
-		load = config.InspectRoot
-	}
-	rootCfg, err := load(*configPath)
+	rootCfg, err := config.LoadRoot(*configPath)
 	if err != nil {
-		if *public {
-			fmt.Fprintln(os.Stderr, "ordinary configuration unavailable")
-		} else {
-			fmt.Fprintf(os.Stderr, "failed to load config: %v\n", err)
-		}
+		fmt.Fprintf(os.Stderr, "failed to load config: %v\n", err)
 		os.Exit(1)
 	}
 
 	instances, err := rootCfg.NormalizeInstances()
 	if err != nil {
-		if *public {
-			fmt.Fprintln(os.Stderr, "ordinary configuration unavailable")
-		} else {
-			fmt.Fprintf(os.Stderr, "failed to normalize config: %v\n", err)
-		}
+		fmt.Fprintf(os.Stderr, "failed to normalize config: %v\n", err)
 		os.Exit(1)
-	}
-	if *public {
-		entries, e := dedicated.PublicEnrollments(instances)
-		if e != nil || json.NewEncoder(os.Stdout).Encode(entries) != nil {
-			fmt.Fprintln(os.Stderr, "ordinary identity unavailable; check eligible node and state permissions")
-			os.Exit(1)
-		}
-		return
 	}
 	config.InitLogger(instances[0].Log)
 

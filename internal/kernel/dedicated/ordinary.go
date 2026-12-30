@@ -17,11 +17,10 @@ import (
 
 // OrdinaryFront shares the V4 supervisor, not Machine authentication. Its
 // selector can be a numeric code rather than the server primary key. It has
-// no fixed role, native machine token, server token or offline fallback.
-func OrdinaryFront(c *cfg.Config) *Machine { return ordinaryIdentity(c, false) }
-
-func ordinaryIdentity(c *cfg.Config, export bool) *Machine {
-	if c == nil || c.Machine != nil || c.Panel.MachineID != 0 || c.Panel.NodeID <= 0 || (c.Panel.Token == "" && !(export && c.Panel.TokenEnv != "")) || c.IsStandalone() || c.Offline != nil || c.Kernel.Type != "singbox" || c.Kernel.CustomConfig != "" || len(c.Kernel.CustomRoute) != 0 || len(c.Kernel.CustomOutbound) != 0 || c.Kernel.ConfigDir == "" {
+// no fixed role, machine token or offline fallback. The ordinary panel
+// token authenticates a signed application, never a forwarding grant.
+func OrdinaryFront(c *cfg.Config) *Machine {
+	if c == nil || c.Machine != nil || c.Panel.MachineID != 0 || c.Panel.NodeID <= 0 || c.Panel.Token == "" || c.IsStandalone() || c.Offline != nil || c.Kernel.Type != "singbox" || c.Kernel.CustomConfig != "" || len(c.Kernel.CustomRoute) != 0 || len(c.Kernel.CustomOutbound) != 0 || c.Kernel.ConfigDir == "" {
 		return nil
 	}
 	for _, k := range []string{"XBOARD_SHARED_FRONT_FILE", "XBOARD_INDEPENDENT_FRONT_FILE", "XBOARD_DEDICATED_FILE", "XBOARD_DEDICATED_SS_FILE"} {
@@ -39,45 +38,7 @@ func ordinaryIdentity(c *cfg.Config, export bool) *Machine {
 		return nil
 	}
 	scope := fmt.Sprintf("dx-ordinary-v1\n%s\n%d", base, c.Panel.NodeID)
-	return &Machine{ordinary: true, base: base, node: c.Panel.NodeID, proto: p, role: "front", dir: filepath.Join(dir, "dx-ordinary-"+credentialKey(scope))}
-}
-
-// PublicEnrollment is for a trusted deployment controller only. It is not
-// a registration request and is never posted by the running node.
-type PublicEnrollment struct {
-	Panel    string `json:"panel_url"`
-	Selector int    `json:"selector"`
-	Public   string `json:"public_key"`
-}
-
-func PublicEnrollments(instances []*cfg.Config) ([]PublicEnrollment, error) {
-	if cfg.ValidateStartupLayout(instances) != nil {
-		return nil, rejected
-	}
-	var entries []PublicEnrollment
-	for _, i := range instances {
-		if i.IsMachineMode() {
-			continue
-		}
-		for _, c := range i.ExpandNodes() {
-			m := ordinaryIdentity(c, true)
-			if m == nil {
-				continue
-			}
-			if _, e := m.device(); e != nil {
-				return nil, e
-			}
-			priv, e := m.signingKey()
-			if e != nil {
-				return nil, e
-			}
-			entries = append(entries, PublicEnrollment{m.base, m.node, hex.EncodeToString(priv.Public().(ed25519.PublicKey))})
-		}
-	}
-	if len(entries) == 0 {
-		return nil, rejected
-	}
-	return entries, nil
+	return &Machine{ordinary: true, base: base, token: c.Panel.Token, node: c.Panel.NodeID, proto: p, role: "front", dir: filepath.Join(dir, "dx-ordinary-"+credentialKey(scope))}
 }
 
 // A second random seed lives under the same private directory. The existing
@@ -115,7 +76,14 @@ func (m *Machine) ordinaryReport(ctx context.Context, port int, key string) (dec
 		Front int `json:"front_id"`
 	}
 	sig := hex.EncodeToString(ed25519.Sign(priv, []byte(msg)))
-	if m.post(ctx, "report", sig, body, &out) != nil || out.Version != 1 || out.Nonce != nonce || out.State != "authorized" || out.Mode != "v4" || out.Gateway <= 0 || out.Front <= 0 || out.Front == out.Gateway || !hexID(out.Grant, 32) {
+	public := hex.EncodeToString(priv.Public().(ed25519.PublicKey))
+	if m.postWithPublic(ctx, "report", sig, body, &out, public) != nil || out.Version != 1 || out.Nonce != nonce {
+		return decision{}, rejected
+	}
+	if out.State == "pending" {
+		return decision{State: "pending"}, rejected
+	}
+	if out.State != "authorized" || out.Mode != "v4" || out.Gateway <= 0 || out.Front <= 0 || out.Front == out.Gateway || !hexID(out.Grant, 32) {
 		return decision{}, rejected
 	}
 	out.decision.front = out.Front

@@ -24,7 +24,7 @@ import (
 	"github.com/cedar2025/xboard-node/internal/kernel/dedicated/syncapi"
 )
 
-// Machine is built only from an expanded, authenticated native Machine instance.
+// Machine supervises a native Machine or an ordinary listener.
 // The ordinary control-plane token never travels on a plugin request.
 type Machine struct {
 	ordinary                      bool
@@ -141,6 +141,10 @@ type decision struct {
 }
 
 func (m *Machine) post(ctx context.Context, path, key string, body any, dst any) error {
+	return m.postWithPublic(ctx, path, key, body, dst, "")
+}
+
+func (m *Machine) postWithPublic(ctx context.Context, path, key string, body any, dst any, public string) error {
 	data, e := json.Marshal(body)
 	if e != nil {
 		return rejected
@@ -157,6 +161,14 @@ func (m *Machine) post(ctx context.Context, path, key string, body any, dst any)
 	req.Header.Set("Accept", "application/json")
 	if path == "report" {
 		req.Header.Set("X-Dedicated-Probe", "v1")
+		if m.ordinary && public != "" {
+			// Bind the native server-token proof to this Ed25519 signature.
+			// The v1 body stays compatible with panels that already pinned us.
+			mac := hmac.New(sha256.New, []byte(m.token))
+			fmt.Fprintf(mac, "dx-apply-v1\n%s\n%s", public, key)
+			req.Header.Set("X-Dedicated-Public", public)
+			req.Header.Set("X-Dedicated-Auth", hex.EncodeToString(mac.Sum(nil)))
+		}
 	}
 	req.Header.Set("Authorization", "Bearer "+key)
 	resp, e := usageClient.Do(req)
@@ -223,8 +235,21 @@ func (m *Machine) supervise(ctx context.Context, port int, run func(context.Cont
 	}
 	defer health.wg.Wait()
 	defer reset()
+	// Missing/old plugin or transport failure: retry after 1, 2, 4 ... 32
+	// ticks. An authenticated pending response resumes normal proof cadence,
+	// but still stops any previous grant. Never slow down the fixed role.
+	skip, backoff := 0, 1
 	syncapi.Poll(ctx, 6*time.Second, func() error {
+		if skip > 0 {
+			skip--
+			return rejected
+		}
 		d, e := m.report(ctx, port, key)
+		if m.ordinary && e != nil && d.State != "pending" {
+			skip, backoff = backoff-1, min(32, backoff*2)
+		} else {
+			backoff = 1
+		}
 		// Only the existing V3 lease engine decides what survives a transport
 		// outage. A cold start, HTTP rejection, TLS error or bad proof never does.
 		if e == disconnected && ctx.Err() == nil && stop != nil && active.Mode == "v3" {

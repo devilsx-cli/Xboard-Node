@@ -2,7 +2,7 @@
 
 新安装器默认使用 `stable`（原增强维护版）。开发版请明确指定 `dev`。**旧脚本可能默认下载 dev，不要用旧菜单执行无参数更新。** 同机实例共用二进制，按机器选择。
 
-[开发版安装、回退及固定入口前置条件](docs/zh/channels.md) · [普通节点断联配置（默认关闭）](ORDINARY-OFFLINE.md) · [受信部署自动登记普通节点公钥（可选）](docs/zh/dx-auto-enroll.md)
+[开发版安装、回退及固定入口前置条件](docs/zh/channels.md) · [普通节点断联配置（默认关闭）](ORDINARY-OFFLINE.md) · [普通节点自动申请自选入口（可选）](docs/zh/ordinary-front.md)
 
 以下为原维护版操作：
 
