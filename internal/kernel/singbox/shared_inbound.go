@@ -48,6 +48,11 @@ func sharedListen(options *option.ListenOptions, ip string) error {
 // Replace just this instance's inbound constructor. No process-global registration,
 // secondary listener, auxiliary process, or user-controlled outbound is involved.
 func (f *sharedFront) register(ctx context.Context, flow, listenIP string, sink *rosterSink) error {
+	// Ordinary mode must consume exactly the native builder's ListenOptions.
+	// Applying the separate Machine override can change or break the socket.
+	if f.fromNode {
+		listenIP = ""
+	}
 	if f.protocol == "shadowsocks" {
 		return f.registerSS(ctx, listenIP, sink)
 	}
@@ -292,4 +297,42 @@ func (m mainMeter) Count(down bool, n int64) {
 	} else {
 		m.c.us.upload.Add(n)
 	}
+}
+
+// Preserve native speed enforcement but do not also send these bytes as
+// ordinary report deltas: the plugin applies both debits in one transaction.
+func (m mainMeter) ObserveDelivered(down bool, n int64) {
+	if down {
+		m.c.us.dedicatedDown.Add(n)
+	} else {
+		m.c.us.dedicatedUp.Add(n)
+	}
+}
+
+func (s *SingBox) WithDeliveredLoad(ordinary map[int][2]int64) map[int][2]int64 {
+	ct := s.connTrackerSafe()
+	if ct == nil {
+		return ordinary
+	}
+	ct.usersMu.RLock()
+	defer ct.usersMu.RUnlock()
+	var merged map[int][2]int64
+	for uid, u := range ct.users {
+		up, down := u.dedicatedUp.Load(), u.dedicatedDown.Load()
+		if up == 0 && down == 0 {
+			continue
+		}
+		if merged == nil {
+			merged = make(map[int][2]int64, len(ordinary)+1)
+			for k, v := range ordinary {
+				merged[k] = v
+			}
+		}
+		v := ordinary[uid]
+		merged[uid] = [2]int64{v[0] + up, v[1] + down}
+	}
+	if merged != nil {
+		return merged
+	}
+	return ordinary
 }

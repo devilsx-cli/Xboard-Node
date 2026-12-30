@@ -27,6 +27,7 @@ import (
 // Machine is built only from an expanded, authenticated native Machine instance.
 // The ordinary control-plane token never travels on a plugin request.
 type Machine struct {
+	ordinary                      bool
 	base, token, proto, role, dir string
 	mid, node                     int
 }
@@ -129,12 +130,14 @@ func (m *Machine) device() (string, error) {
 }
 
 type decision struct {
-	Version int    `json:"version"`
-	State   string `json:"state"`
-	Nonce   string `json:"nonce"`
-	Mode    string `json:"mode"`
-	Gateway int    `json:"gateway_id"`
-	Grant   string `json:"grant"`
+	ProbePending bool   `json:"probe_pending,omitempty"`
+	front        int    // authoritative primary key for a numeric ordinary selector
+	Version      int    `json:"version"`
+	State        string `json:"state"`
+	Nonce        string `json:"nonce"`
+	Mode         string `json:"mode"`
+	Gateway      int    `json:"gateway_id"`
+	Grant        string `json:"grant"`
 }
 
 func (m *Machine) post(ctx context.Context, path, key string, body any, dst any) error {
@@ -142,12 +145,19 @@ func (m *Machine) post(ctx context.Context, path, key string, body any, dst any)
 	if e != nil {
 		return rejected
 	}
-	req, e := http.NewRequestWithContext(ctx, "POST", m.base+"/api/v1/dedicated-exit/machine/"+path, bytes.NewReader(data))
+	channel := "machine"
+	if m.ordinary {
+		channel = "ordinary"
+	}
+	req, e := http.NewRequestWithContext(ctx, "POST", m.base+"/api/v1/dedicated-exit/"+channel+"/"+path, bytes.NewReader(data))
 	if e != nil {
 		return rejected
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
+	if path == "report" {
+		req.Header.Set("X-Dedicated-Probe", "v1")
+	}
 	req.Header.Set("Authorization", "Bearer "+key)
 	resp, e := usageClient.Do(req)
 	if e != nil {
@@ -169,6 +179,9 @@ func (m *Machine) post(ctx context.Context, path, key string, body any, dst any)
 	return nil
 }
 func (m *Machine) report(ctx context.Context, port int, key string) (decision, error) {
+	if m.ordinary {
+		return m.ordinaryReport(ctx, port, key)
+	}
 	var b [16]byte
 	rand.Read(b[:])
 	nonce := hex.EncodeToString(b[:])
@@ -194,7 +207,10 @@ func (m *Machine) supervise(ctx context.Context, port int, run func(context.Cont
 	if err != nil {
 		return
 	}
+	retry := m.ordinary
 	var active decision
+	var roleCtx context.Context
+	health := healthWorker{running: make(chan struct{}, 1)}
 	var stop context.CancelFunc
 	var done chan struct{}
 	reset := func() {
@@ -202,8 +218,10 @@ func (m *Machine) supervise(ctx context.Context, port int, run func(context.Cont
 			stop()
 			<-done
 			stop = nil
+			retry = m.ordinary
 		}
 	}
+	defer health.wg.Wait()
 	defer reset()
 	syncapi.Poll(ctx, 6*time.Second, func() error {
 		d, e := m.report(ctx, port, key)
@@ -214,12 +232,16 @@ func (m *Machine) supervise(ctx context.Context, port int, run func(context.Cont
 		}
 		if e != nil || ctx.Err() != nil {
 			reset()
+			if retry && ctx.Err() == nil {
+				retry = m.settle(ctx, key)
+			}
 			return rejected
 		}
-		if stop != nil && active.Grant == d.Grant && active.Mode == d.Mode && active.Gateway == d.Gateway {
+		if stop != nil && active.Grant == d.Grant && active.front == d.front && active.Mode == d.Mode && active.Gateway == d.Gateway {
 			select {
 			case <-done:
 			default:
+				health.offer(roleCtx, m, d, key)
 				return nil
 			}
 		}
@@ -229,6 +251,8 @@ func (m *Machine) supervise(ctx context.Context, port int, run func(context.Cont
 		active = d
 		done = make(chan struct{})
 		go func() { defer close(done); run(child, d, key) }()
+		roleCtx = child
+		health.offer(roleCtx, m, d, key)
 		return nil
 	})
 }
@@ -239,15 +263,23 @@ func (m Machine) RunFront(ctx context.Context, port int, profile string, count f
 	if m.role != "front" || port < 1 || port > 65535 {
 		return
 	}
+	if m.ordinary && m.proto == "" && (profile == "anytls" || profile == "anytls-ech" || profile == "vless" || profile == "vless-vision" || profile == "shadowsocks") {
+		m.proto = profile
+	}
 	if profile != m.proto && !(m.proto == "anytls" && profile == "anytls-ech") && !(m.proto == "vless" && profile == "vless-vision") {
 		return
 	}
 	m.proto = profile
 	m.supervise(ctx, port, func(child context.Context, d decision, key string) {
-		rt := IndependentFront(m.base, d.Gateway, m.node, key, filepath.Join(m.dir, "v4"))
+		front := m.node
+		if m.ordinary {
+			front = d.front
+		}
+		rt := IndependentFront(m.base, d.Gateway, front, key, filepath.Join(m.dir, "v4"))
 		if rt == nil {
 			return
 		}
+		rt.c.ordinary = m.ordinary
 		install(rt)
 		defer install(nil)
 		defer publish(0, nil)

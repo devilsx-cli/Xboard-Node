@@ -32,8 +32,10 @@ var ipPool = sync.Pool{
 // Traffic counters are lock-free atomics (read on every packet).
 // IP tracking uses a lightweight mutex (only touched at connect/disconnect).
 type userStats struct {
-	upload   atomic.Int64
-	download atomic.Int64
+	// Post-write batches already charge the main plan on the panel.
+	dedicatedUp, dedicatedDown atomic.Int64
+	upload                     atomic.Int64
+	download                   atomic.Int64
 
 	mu        sync.RWMutex   // RWMutex for concurrent reads
 	ips       map[string]int // sourceIP → refcount (number of active conns from that IP)

@@ -44,6 +44,7 @@ type sharedLease struct {
 // There is one controller per matched kernel, not one per ordinary user or
 // inbound generation. Full configuration reloads must not lose UUID history.
 type sharedFront struct {
+	fromNode bool
 	machine  *dedicated.Machine
 	auto     atomic.Pointer[dedicated.Runtime]
 	protocol string
@@ -71,9 +72,11 @@ func (f *sharedFront) kind() string {
 	return "vless"
 }
 
+func (f *sharedFront) frontID() int { return f.machine.ResolvedFront(f.auto.Load(), f.FrontID) }
+
 func (f *sharedFront) gatewayID() int {
 	if f.machine != nil {
-		return f.auto.Load().FrontGateway(f.FrontID)
+		return f.auto.Load().FrontGateway(f.frontID())
 	}
 	return f.NodeID
 }
@@ -103,7 +106,7 @@ func (f *sharedFront) start(port int, sink rosterSink, flow string) {
 				for _, g := range grants {
 					users = append(users, sharedUser{BindingID: g.BindingID, UserID: g.UserID, UUID: g.UUID, Expires: g.Expires, epoch: g.Epoch})
 				}
-				return f.replace(ctx, &sharedSnapshot{Version: 2, NodeID: f.gatewayID(), FrontID: f.FrontID, Expires: expires, Users: users})
+				return f.replace(ctx, &sharedSnapshot{Version: 2, NodeID: f.gatewayID(), FrontID: f.frontID(), Expires: expires, Users: users})
 			}
 			if f.machine != nil {
 				profile := f.protocol
@@ -161,7 +164,7 @@ func routeKey(id uuid.UUID) uuid.UUID { id[6], id[7] = 0, 0; return id }
 
 func (f *sharedFront) validate(s *sharedSnapshot, now int64) (map[uuid.UUID]sharedUser, bool) {
 	gateway := f.gatewayID()
-	if s == nil || (f.machine != nil && gateway <= 0) || s.NodeID != gateway || s.FrontID != f.FrontID || s.Version != 2 || s.Expires <= now || s.Expires > now+60 || s.Users == nil {
+	if s == nil || (f.machine != nil && gateway <= 0) || s.NodeID != gateway || s.FrontID != f.frontID() || s.Version != 2 || s.Expires <= now || s.Expires > now+60 || s.Users == nil {
 		return nil, false
 	}
 	users := make(map[uuid.UUID]sharedUser, len(s.Users))

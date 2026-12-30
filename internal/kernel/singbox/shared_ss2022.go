@@ -120,7 +120,7 @@ func (h *ssInbound) rebuild() error {
 		if g.gateway <= 0 || g.gateway != h.front.gatewayID() {
 			return errSharedDenied
 		}
-		hash := sha256.Sum256([]byte(fmt.Sprintf("DedicatedExit:ss2022:front:v1:%d:%d:%s", g.gateway, h.front.FrontID, id.String())))
+		hash := sha256.Sum256([]byte(fmt.Sprintf("DedicatedExit:ss2022:front:v1:%d:%d:%s", g.gateway, h.front.frontID(), id.String())))
 		key := base64.StdEncoding.EncodeToString(hash[:16])
 		if seen[key] {
 			return errSharedDenied

@@ -5,6 +5,7 @@ import (
 	"github.com/cedar2025/xboard-node/internal/kernel/dedicated"
 	"github.com/cedar2025/xboard-node/internal/kernel/dedicated/syncapi"
 	"github.com/cedar2025/xboard-node/internal/model"
+	"net"
 	"os"
 	"strings"
 )
@@ -23,6 +24,12 @@ func (s *SingBox) AttachShared(c *config.Config, r *dedicated.Runtime) {
 	if r == nil {
 		if machine := dedicated.NativeMachine(c, false); machine != nil {
 			s.shared = &sharedFront{sharedConfig: &sharedConfig{FrontID: c.Panel.NodeID}, protocol: c.Panel.NodeType, machine: machine}
+			return
+		}
+	}
+	if r == nil {
+		if m := dedicated.OrdinaryFront(c); m != nil {
+			s.shared = &sharedFront{sharedConfig: &sharedConfig{FrontID: c.Panel.NodeID}, machine: m, protocol: c.Panel.NodeType, fromNode: true}
 			return
 		}
 	}
@@ -59,9 +66,12 @@ func (s *SingBox) AttachShared(c *config.Config, r *dedicated.Runtime) {
 	s.shared = &sharedFront{sharedConfig: &p, fixed: r}
 }
 
-// Vision is negotiated separately, only on an expanded native Machine.
+// Vision is negotiated only on an independently verified listener.
 // Legacy independent and shared controls still require empty flow.
 func (s *SingBox) SharedFrontEnabled(n *model.NodeSpec) bool {
+	if s.shared != nil && s.shared.fromNode && (n == nil || s.shared.protocol == "" || (n.ListenIP != "" && (net.ParseIP(n.ListenIP) == nil || strings.Contains(n.ListenIP, "%")))) {
+		return false
+	}
 	if s.shared != nil && s.shared.protocol != "" {
 		return n != nil && n.Protocol == s.shared.protocol && ((n.Protocol == "shadowsocks" && n.Cipher == "2022-blake3-aes-128-gcm" && n.Plugin == "" && n.PluginOpt == "" && n.ServerKey != "") || n.Protocol == "anytls" || (n.Protocol == "vless" && n.TLS == 2 && n.TLSSettings != nil && (n.Decryption == "" || n.Decryption == "none") && (n.Flow == "" || (s.shared.machine != nil && n.Flow == "xtls-rprx-vision")))) && (n.Network == "" || n.Network == "tcp") && n.ServerPort > 0 && !n.GetProxyProtocol() && (n.Multiplex == nil || !n.Multiplex.Enabled)
 	}

@@ -56,6 +56,7 @@ func validBase(base string) bool {
 }
 
 type onlineSnapshot struct {
+	Delivery string    `json:"delivery,omitempty"`
 	Version  int       `json:"version"`
 	Node     int       `json:"node_id"`
 	Front    int       `json:"front_id"`
@@ -70,7 +71,13 @@ const onlineWindow = 8 << 20
 
 func (c config) online(ctx context.Context, cap string, port int, count int64, closed []string) (snapshot, []string, error) {
 	nonce := uuid.NewString()
-	body, e := json.Marshal(map[string]any{"version": 4, "holder": c.holder, "panel_url": c.base, "nonce": nonce, "capability": cap, "listen_port": port, "connections": count, "closed": closed})
+	in := map[string]any{"version": 4, "holder": c.holder, "panel_url": c.base, "nonce": nonce, "capability": cap, "listen_port": port, "connections": count, "closed": closed}
+	mode := ""
+	if c.ordinary {
+		mode = "postwrite-v1"
+		in["delivery"] = mode
+	}
+	body, e := json.Marshal(in)
 	if e != nil {
 		return snapshot{}, nil, rejected
 	}
@@ -93,7 +100,7 @@ func (c config) online(ctx context.Context, cap string, port int, count int64, c
 	raw, e := io.ReadAll(io.LimitReader(resp.Body, 4<<20+1))
 	var x onlineSnapshot
 	now := time.Now().Unix()
-	if e != nil || len(raw) > 4<<20 || syncapi.StrictJSON(raw, &x) != nil || x.Version != 4 || x.Nonce != nonce || x.Node != c.NodeID || x.Front != c.frontID || x.Retire == nil || x.Bindings == nil || x.Issued < sent.Unix()-2 || x.Issued > now+2 || x.Expires != x.Issued+12 || x.Expires <= now || !validBindings(x.Bindings, now) {
+	if e != nil || len(raw) > 4<<20 || syncapi.StrictJSON(raw, &x) != nil || x.Version != 4 || x.Delivery != mode || x.Nonce != nonce || x.Node != c.NodeID || x.Front != c.frontID || x.Retire == nil || x.Bindings == nil || x.Issued < sent.Unix()-2 || x.Issued > now+2 || x.Expires != x.Issued+12 || x.Expires <= now || !validBindings(x.Bindings, now) {
 		return snapshot{}, nil, rejected
 	}
 	seen := make(map[string]bool)
@@ -124,7 +131,7 @@ func (l *ledger) drained(ids []string) []string {
 	}
 	pending := map[string]bool{}
 	for _, a := range l.state.Accounts {
-		if a.Pending != nil || a.sending != nil || a.Up != 0 || a.Down != 0 {
+		if a.dirty() || a.sending != nil || a.writing != 0 {
 			_, id, _ := strings.Cut(a.Period, ":")
 			pending[id] = true
 		}

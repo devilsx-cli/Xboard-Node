@@ -115,6 +115,14 @@ func (s *SingBox) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec
 
 	ctx, cancel := context.WithCancel(context.Background())
 	ctx = include.Context(ctx)
+	// A normal v2 panel can omit node_type. Bind only the actual profile
+	// that this inbound is starting; never infer it from an admin request.
+	if f := s.shared; f != nil && f.fromNode && f.protocol == "" && nodeConfig != nil {
+		switch nodeConfig.Protocol {
+		case "anytls", "vless", "shadowsocks":
+			f.protocol = nodeConfig.Protocol
+		}
+	}
 	var sink rosterSink
 	if s.SharedFrontEnabled(nodeConfig) {
 		if err := s.shared.register(ctx, nodeConfig.Flow, nodeConfig.ListenIP, &sink); err != nil {

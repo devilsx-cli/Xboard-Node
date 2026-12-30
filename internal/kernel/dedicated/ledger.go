@@ -30,16 +30,29 @@ type account struct {
 	Retired  bool
 	Up, Down int64
 	Pending  *usageEvent
+	Turn     uint64 `json:",omitempty"`
+	Staged   bool   `json:",omitempty"`
+	Parked   bool   `json:",omitempty"`
+	Exposure int64  `json:",omitempty"`
+	Review   bool   `json:",omitempty"`
+	Refused  bool   `json:",omitempty"`
+	retryAt  time.Time
+	writing  int64
+	changed  chan struct{}
+	crashed  bool
+	Drain    bool `json:",omitempty"`
 	held     bool
 	sending  chan struct{}
 }
 
 type book struct {
+	PostWrite    bool     `json:",omitempty"`
 	Holder       string   `json:",omitempty"`
 	Origin       string   `json:",omitempty"`
 	Offline      *v3State `json:",omitempty"`
 	Version      int
 	Node         int
+	Front        int `json:",omitempty"`
 	Accounts     map[string]*account
 	Owners       map[int]int
 	Credentials  map[string]int
@@ -59,6 +72,7 @@ type ledger struct {
 	state  book
 	meters map[int]*meter
 	failed bool
+	notify chan struct{}
 }
 
 type meter struct {
@@ -96,6 +110,10 @@ func openLedger(c config) (*ledger, error) {
 		return nil, rejected
 	}
 	l := &ledger{dir: dir, meters: make(map[int]*meter), state: book{Version: 2, Node: c.NodeID, Accounts: make(map[string]*account), Owners: make(map[int]int), Credentials: make(map[string]int)}}
+	if c.ordinary {
+		l.state.PostWrite = true
+		l.notify = make(chan struct{}, 1)
+	}
 	if c.v3() && l.initV3(c) != nil {
 		return nil, rejected
 	}
@@ -105,6 +123,9 @@ func openLedger(c config) (*ledger, error) {
 	if fresh {
 		if c.Independent {
 			l.state.Holder = uuid.NewString()
+			if c.ordinary {
+				l.state.Front = c.frontID
+			}
 		}
 		if err := l.save(); err != nil {
 			return nil, rejected
@@ -128,13 +149,32 @@ func openLedger(c config) (*ledger, error) {
 		}
 		var e envelope
 		var b book
-		if err != nil || json.Unmarshal(raw, &e) != nil || sha256.Sum256(e.Payload) != e.Checksum || json.Unmarshal(e.Payload, &b) != nil || b.Version != 2 || b.Node != c.NodeID || b.Accounts == nil || b.Owners == nil || b.Credentials == nil {
+		if err != nil || json.Unmarshal(raw, &e) != nil || sha256.Sum256(e.Payload) != e.Checksum || json.Unmarshal(e.Payload, &b) != nil || b.Version != 2 || b.PostWrite != c.ordinary || b.Node != c.NodeID || b.Accounts == nil || b.Owners == nil || b.Credentials == nil {
 			return nil, rejected
 		}
 		for key, a := range b.Accounts {
 			if a != nil {
 				a.held = a.Pending != nil || a.Up != 0 || a.Down != 0
-				if a.Pending != nil && (!a.Pending.valid(a) || a.Up != 0 || a.Down != 0) {
+				if c.ordinary {
+					if a.Left < 0 || a.Left > onlineWindow || a.Exposure < 0 || a.Exposure > onlineWindow || a.Up > onlineWindow || a.Down > onlineWindow || (a.Pending == nil && (a.Parked || a.Staged)) {
+						return nil, rejected
+					}
+					used := a.Left + a.Exposure + a.Up + a.Down
+					if e := a.Pending; e != nil {
+						if !e.valid(a) || e.EventID != a.eventID() || e.Upload > onlineWindow || e.Download > onlineWindow {
+							return nil, rejected
+						}
+						used += e.Upload + e.Download
+					}
+					if used > onlineWindow {
+						return nil, rejected
+					}
+					a.crashed = a.Exposure != 0
+					if a.Refused && !a.dirty() {
+						return nil, rejected
+					}
+					a.held = a.held || a.crashed || a.Review || a.Refused
+				} else if a.Pending != nil && (!a.Pending.valid(a) || a.Up != 0 || a.Down != 0) {
 					return nil, rejected
 				}
 			}
@@ -155,8 +195,17 @@ func openLedger(c config) (*ledger, error) {
 		if b.Origin != l.state.Origin || b.Offline != nil || (c.Independent && (adopt || uuid.Validate(b.Holder) != nil)) || (!c.Independent && b.Holder != "") {
 			return nil, rejected
 		}
+		// Front is a routing hint only. The preexisting Origin check above
+		// still pins the complete tenant and sync route for older journals.
+		if b.Front != 0 && (!c.Independent || !c.ordinary || b.Front != c.frontID) {
+			return nil, rejected
+		}
+		pinFront := c.Independent && c.ordinary && b.Front == 0 && c.frontID > 0
+		if pinFront {
+			b.Front = c.frontID
+		}
 		l.state = b
-		if adopt && l.save() != nil {
+		if (adopt || pinFront) && l.save() != nil {
 			return nil, rejected
 		}
 	}
@@ -288,6 +337,9 @@ func (l *ledger) newMeter(a *account, speed int64) *meter {
 // A report in flight is not a revocation. Wait without holding the ledger
 // lock, then recheck the same meter, quota, lease and report outcome.
 func (m *meter) available(ctx context.Context) bool {
+	if m.store.notify != nil {
+		return m.reserve(ctx, 0) > 0
+	}
 	l := m.store
 	for {
 		l.mu.Lock()
@@ -338,6 +390,12 @@ func (m *meter) charge(ctx context.Context, n int64, down bool) int64 {
 	if limiter != nil {
 		gate.Lock()
 		defer gate.Unlock()
+	}
+	if m.store.notify != nil {
+		if n <= 0 || n > 8192 || limiter != nil && limiter.WaitN(ctx, int(n)) != nil {
+			return 0
+		}
+		return m.reserve(ctx, n)
 	}
 	l := m.store
 	for {

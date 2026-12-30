@@ -182,6 +182,7 @@ func (b binding) limitsValid() bool {
 type config struct {
 	Independent    bool `json:"independent_v4,omitempty"`
 	frontID        int
+	ordinary       bool
 	base, holder   string
 	OfflineSS2022  bool   `json:"offline_ss2022,omitempty"`
 	OfflineTenant  string `json:"offline_tenant,omitempty"`

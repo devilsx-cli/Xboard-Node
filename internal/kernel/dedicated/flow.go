@@ -68,6 +68,9 @@ func handshake(c net.Conn, b binding, dst M.Socksaddr) (io.Reader, error) {
 		limited := &io.LimitedReader{R: c, N: 32768}
 		reader := bufio.NewReader(limited)
 		resp, e := http.ReadResponse(reader, &req)
+		if e == nil && resp.StatusCode == http.StatusProxyAuthRequired {
+			return nil, proxyAuthFailed
+		}
 		if e != nil || resp.StatusCode != http.StatusOK || limited.N == 0 {
 			return nil, rejected
 		}
@@ -82,6 +85,9 @@ func handshake(c net.Conn, b binding, dst M.Socksaddr) (io.Reader, error) {
 		}
 		reader := varbin.StubReader(c)
 		auth, e := socks5.ReadAuthResponse(reader)
+		if e == nil && auth.Method == 0xff {
+			return nil, proxyAuthFailed
+		}
 		if e != nil || auth.Method != method {
 			return nil, rejected
 		}
@@ -90,7 +96,10 @@ func handshake(c net.Conn, b binding, dst M.Socksaddr) (io.Reader, error) {
 				return nil, rejected
 			}
 			a, e := socks5.ReadUsernamePasswordAuthResponse(reader)
-			if e != nil || a.Status != socks5.UsernamePasswordStatusSuccess {
+			if e == nil && a.Status != socks5.UsernamePasswordStatusSuccess {
+				return nil, proxyAuthFailed
+			}
+			if e != nil {
 				return nil, rejected
 			}
 		}
@@ -159,14 +168,32 @@ func (r *Runtime) serve(parent context.Context, expected *slot, id string, bid, 
 					return
 				}
 				allow := h.b.meter.charge(ctx, int64(n), down)
-				if allow <= 0 || !h.live() || parent.Err() != nil || ctx.Err() != nil {
+				if allow <= 0 {
 					return
 				}
-				if main != nil {
-					main.Count(down, allow)
+				live := h.live() && parent.Err() == nil && ctx.Err() == nil
+				var sent int
+				var writeErr error
+				if r.c.ordinary {
+					if live {
+						sent, writeErr = to.Write(buf[:allow])
+					}
+					if !h.b.meter.written(allow, int64(sent), down) || !live {
+						return
+					}
+					if observer, ok := main.(interface{ ObserveDelivered(bool, int64) }); ok {
+						observer.ObserveDelivered(down, int64(sent))
+					}
+				} else {
+					if !live {
+						return
+					}
+					if main != nil {
+						main.Count(down, allow)
+					}
+					sent, writeErr = to.Write(buf[:allow])
 				}
-				sent, err := to.Write(buf[:allow])
-				if err != nil || sent != n {
+				if writeErr != nil || sent != n {
 					return
 				}
 			}

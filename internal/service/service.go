@@ -1082,6 +1082,9 @@ func (s *Service) trackAndEnforce(ctx context.Context) {
 	}
 
 	s.tracker.Process(traffic, aliveIPs, connCount)
+	if sb, ok := s.kernel.(*singbox.SingBox); ok {
+		traffic = sb.WithDeliveredLoad(traffic)
+	}
 	s.speedTracker.Observe(time.Now(), traffic)
 	if s.offline != nil {
 		s.checkpoint()
