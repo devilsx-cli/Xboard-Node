@@ -1,15 +1,36 @@
-# Stable · 增强维护版
+# Xboard-Node · 稳定版（`stable`）
 
-节点与 CLI 沿用原提交 743d3d4716f1a27a23cfc444283f5b05b097c76d 的已发布二进制。安装器更新为双通道。请取本次 stable 的 install.sh 保存为文件，运行 `bash install.sh stable` 或 `bash install.sh upgrade stable`。旧安装器和无配套菜单的旧 xbctl 可能默认选择 dev，勿用于稳定版更新。以下历史文档如有冲突，以此说明为准。
+日常运行推荐稳定版。 [查看开发版说明](https://github.com/devilsx-cli/Xboard-Node/blob/dev/README.md)
 
-# Xboard-Node Stable
+在使用 systemd 的 Linux 节点服务器上以 `root` 执行，支持 AMD64 和 ARM64。请先确认已安装 `curl`。**按需选择一段命令，不要依次执行。**
 
-适用于 Xboard 的节点端维护版，支持 sing-box 和 Xray。可通过命令行菜单安装、更新和管理多份节点配置。
+## 首次安装
 
-| 使用场景 | 查看教程 |
-| --- | --- |
-| 首次部署节点 | [一键安装](docs/zh/install.md) |
-| 已安装原版节点 | [保留配置迁入维护版](docs/zh/install.md#migrate) |
-| 已在使用维护版 | [日常更新](docs/zh/update.md) |
+先在面板创建节点，并放行节点监听端口。以下命令直接进入稳定版安装向导：
 
-[Xboard 面板](https://github.com/devilsx-cli/Xboard) · [反馈问题](https://github.com/devilsx-cli/Xboard-Node/issues) · [MPL-2.0](https://www.mozilla.org/en-US/MPL/2.0/)
+```bash
+curl -fLsS https://github.com/devilsx-cli/Xboard-Node/releases/download/stable/install.sh -o xboard-node-stable.sh &&
+bash ./xboard-node-stable.sh install --interactive stable
+```
+
+按提示填写面板根地址、节点 ID 和通信令牌。使用机器模式时，改填机器 ID 和机器令牌。令牌只在私密终端输入，不要分享含令牌的截图。
+
+## 更新稳定版
+
+已在使用 `stable` 时执行。更新或切换前请备份程序、配置、凭证和服务状态。同机共用程序的节点会一起更新，运行中的连接会短暂中断。
+
+```bash
+curl -fLsS https://github.com/devilsx-cli/Xboard-Node/releases/download/stable/install.sh -o xboard-node-stable.sh &&
+bash ./xboard-node-stable.sh upgrade stable
+```
+
+## 从稳定版切换到开发版
+
+切换前请确认同机所有实例都适合使用开发版。 无需卸载，使用目标版本的 `upgrade` 命令：
+
+```bash
+curl -fLsS https://github.com/devilsx-cli/Xboard-Node/releases/download/dev/install.sh -o xboard-node-dev.sh &&
+bash ./xboard-node-dev.sh upgrade dev
+```
+
+完成后，在面板确认节点在线、流量上报正常，并用客户端测试连接。
