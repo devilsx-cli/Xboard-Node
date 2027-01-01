@@ -1,39 +1,23 @@
-# 安装通道和固定入口
+# 通道切换
 
-此预发布仅面向 Linux amd64、arm64。普通安装不自动开启独享、共享或离线功能。同机多份服务共用程序，更新会中断原来正在运行的服务；先保存配置、凭证、菜单、服务单元、启停状态和原程序对。不要在仅可接受维护版的节点上试用。
+在节点服务器上以 `root` 执行。先备份程序、配置、凭证和服务状态。切换会重启同机共用程序的运行实例，以下命令二选一。
 
-| 新安装器参数 | 实际 GitHub Release 标签 | 版本检查 |
-| --- | --- | --- |
-| 无参数或 `stable` | `stable`（原维护版） | 原始四个发布资产的 SHA256、旧提交和构建时间 |
-| `dev` | `dev`（独立预发布） | 同一次构建的 40 位提交号加 `-dev`，从对应提交加载菜单 |
-
-原维护版提交为 `743d3d4716f1a27a23cfc444283f5b05b097c76d`，构建时间 `2026-12-06T15:14:19Z`。`--version dev` 同样指开发版；`dev` 通道参数不能与 `--version` 或本地文件混用。旧脚本或独立旧 xbctl 默认请求 dev，必须先取新版安装器并明确选 stable 或 dev。未发布、下载失败、程序版本不配套或原版摘要不符时停止，不自动跨通道。
-
-## 试用与回切
-
-先确认独立预发布的标签、提交和 SHA256SUMS，核对安装器及目标架构两个原始文件 `xboard-node-linux-<架构>` 和 `xbctl-linux-<架构>` 的 SHA256。将该次发布的 `install.sh` 保存为普通文件，不要用管道或进程替换。以下命令按用途选择一条，不要顺序执行：
+## 从稳定版切换到开发版
 
 ```bash
-bash install.sh dev              # 进入开发版菜单，选 1 新装或 2 更新
-bash install.sh upgrade dev      # 更新至开发版
-bash install.sh upgrade stable   # 仅在完成下述回退准备后恢复原维护版
+curl -fLsS https://github.com/devilsx-cli/Xboard-Node/releases/download/dev/install.sh -o xboard-node-dev.sh &&
+bash ./xboard-node-dev.sh upgrade dev
 ```
 
-新版 `xbctl menu dev` 和 `xbctl upgrade dev` 需要已安装的配套新版菜单。**不带通道的菜单和更新均默认原维护版，即便当前是开发版。** 缺少菜单时，开发通道拒绝升级，请重新取得上述对应脚本。原版 CLI 不识别新通道，切回后如需再次试用请用新版脚本。令牌仅在私密终端按交互提示输入，不写入命令行或日志。
+## 从开发版切换到稳定版
 
-离线使用预先校验的本地对时，明确给出 `--version dev --binary <节点文件> --xbctl-binary <CLI文件>`。只给一个文件会拒绝，不会从当前目录自动拾取。更新前后比较程序和运行文件摘要、实际端口、普通连接、面板回报；健康端点不能证明独享通行。
+如已启用独享、共享入口或断联功能，请勿直接降级。先撤销相关授权、结清待上报用量、保留最新账本，并恢复稳定版兼容配置。 无需卸载，使用目标版本的 `upgrade` 命令：
 
-## 固定入口：不是一次普通安装就能启用
+```bash
+curl -fLsS https://github.com/devilsx-cli/Xboard-Node/releases/download/stable/install.sh -o xboard-node-stable.sh &&
+bash ./xboard-node-stable.sh upgrade stable
+```
 
-原服务每个进程仅绑定一组已有授权，固定 SS2022 AES-128 **仅 TCP**。交互时明确填写节点协议 `shadowsocks`；面板根地址和节点 ID 必须唯一匹配，使用 singbox 或 xray。不要在同面板 machine、固定节点的普通离线配置或自定义路由、出站中启用。无配对时走普通路径；错误或冲突的配对可能导致整个进程拒绝启动。
+完成后，在面板确认节点在线、流量上报正常，并用客户端测试连接。
 
-- V2：由管理员在原服务的受限环境中提供 `XBOARD_DEDICATED_FILE`（控制配置）与 `XBOARD_DEDICATED_SS_FILE`（原 SS 配置）的绝对文件路径。安装器和 CLI 不生成、不推断这两份文件。文件必须属于运行 UID、权限 0600、单链接、规范路径、严格 JSON。控制端 `enabled` 为真，`node_id` 与原节点一致，`panel_url`、`panel_token` 为空；`snapshot_url`、`usage_url` 为同一 HTTPS 源根下 `/api/v1/dedicated-exit/{snapshot,usage}/<id>`，不带租户子路径或查询参数。两文件的 `snapshot_url` 和 `snapshot_key` 必须一致；`server_key` 独立，不能复用普通令牌。`listen` 指定实际 IP 和端口，禁止通配地址；`target` 只核对原回环地址及 `listen_port`，不是另开一个网关。
-- `state_dir` 必须是独立持久绝对路径，私有父目录下首次由进程创建 0700 子目录，存量目录必须有可验证的 `ledger.json`。禁止多写者和跨租户复用。无来源旧账需另行停旧写者、核对归属、周期、未决用量与原始摘要后再评估迁移。没有确认则保持禁用。
-- V3 只适用于已预留的独立周/月固定权益，须明确协商 `offline_ss2022`、`offline_tenant`、`offline_seconds` 以及 `XBOARD_DEDICATED_LISTEN`（端口与 `listen_port` 一致）。不同时使用 V2 SS 文件或共享文件，不续租、不新增、不换绑；离线重启后须重新获取可信全量。共享入口和依赖主套餐的权益不允许离线授权。
-- 共享仅限同面板同进程、不同 ID 的固定 V2 与 singbox 普通 VLESS TCP Reality 空 flow 入口，另需受限 `XBOARD_SHARED_FRONT_FILE`、可用主用户及 `shared-reality-dual-v2`。Vision、复用、Proxy Protocol、Xray 或跨进程共享不在本次范围。
-
-若出口错误、直连回落、撤权失效、计量不符或升级失败，停止新授权，先核对撤权、未决上报及最终结算，保留最新账本，不能覆盖旧快照、强行降级账本或重分配权益。恢复兼容原版的配置和服务环境后才可回切程序；未决不清保持冻结。回读运行文件、菜单、服务、端口和业务流量。
-
-## 发布约束
-
-`dev` 的 CI 仅手动验证，不写仓库、不创建发布、不推容器。只允许为已验提交创建独立的 `dev` 预发布，不设为最新版，不覆盖 `stable` 资产。两架构使用同一提交和构建时间，版本为完整提交号加 `-dev`。按架构复核安装、原版回切和失败恢复；离线脚本测试的下载和 systemd 是替身，不代表真实部署。
+[查看固定入口回切前的兼容条件](fixed-entry-compat.md)

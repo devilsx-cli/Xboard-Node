@@ -1,41 +1,23 @@
-# 节点日常更新
+# 开发版维护 · [返回首页](../../README.md)
 
-> 本页仅针对原维护版。开发版请先看[双通道与回退说明](channels.md)，不要照搬旧脚本，也不要对启用独享或断联的节点直接降级。
+在节点服务器上用 `root` 执行，以下命令二选一。请勿使用旧菜单的无参数更新。
 
-[返回首页](../../README.md) · [安装与迁移](install.md)
+## 更新开发版
 
-适用于已安装维护版的节点。仍在使用原版一键脚本的服务器，请先[迁入维护版](install.md#migrate)。
-
-## 更新节点
-
-在节点服务器上以 `root` 执行以下命令，或运行 `xbctl menu` 选择 **2 更新**。两种方式任选一种。
+已在使用 `dev` 时执行。更新或切换前请备份程序、配置、凭证和服务状态。同机共用程序的节点会一起更新，运行中的连接会短暂中断。
 
 ```bash
-xbctl upgrade
+curl -fLsS https://github.com/devilsx-cli/Xboard-Node/releases/download/dev/install.sh -o xboard-node-dev.sh &&
+bash ./xboard-node-dev.sh upgrade dev
 ```
 
-默认从[维护版发布页](https://github.com/devilsx-cli/Xboard-Node/releases/tag/dev)下载程序，保留原配置和凭证。无需再次填写令牌或重新安装。
+## 从开发版切换到稳定版
 
-同一程序下正在运行的服务会一起重启，连接可能短暂中断。原先停止的服务保持停止。多台服务器建议分批更新。
-
-## 更新后检查
-
-运行 `xbctl menu`，选择 **7 查看状态**。确认面板显示在线，客户端可连接且有新流量上报。遇到异常时，选择 **8 按配置查看运行日志**。
-
-<details>
-<summary>需要退回上一个版本时</summary>
-
-更新前的程序和配置备份位于 `/etc/xboard-node/backups/`。按更新时显示的路径选择备份，将下面的 `备份目录` 换成实际目录名。
+如已启用独享、共享入口或断联功能，请勿直接降级。先撤销相关授权、结清待上报用量、保留最新账本，并恢复稳定版兼容配置。 无需卸载，使用目标版本的 `upgrade` 命令：
 
 ```bash
-backup="/etc/xboard-node/backups/备份目录"
-test -f "$backup/xboard-node" && test -f "$backup/xbctl" &&
-  bash /etc/xboard-node/menu.sh upgrade \
-    --binary "$backup/xboard-node" --xbctl-binary "$backup/xbctl"
+curl -fLsS https://github.com/devilsx-cli/Xboard-Node/releases/download/stable/install.sh -o xboard-node-stable.sh &&
+bash ./xboard-node-stable.sh upgrade stable
 ```
 
-此命令恢复两个程序，继续使用当前配置。完成后重新检查节点连接和流量上报。
-
-</details>
-
-[返回首页](../../README.md)
+完成后，在面板确认节点在线、流量上报正常，并用客户端测试连接。
