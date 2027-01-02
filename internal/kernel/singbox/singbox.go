@@ -105,7 +105,7 @@ func (s *SingBox) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls 
 }
 
 func (s *SingBox) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
-	cfgMap := buildConfig(s.cfg, nodeConfig, users, tls)
+	cfgMap := s.buildConfig(nodeConfig, users, tls)
 	data, err := json.Marshal(cfgMap)
 	if err != nil {
 		return fmt.Errorf("marshal config: %w", err)
@@ -218,7 +218,7 @@ func (s *SingBox) releaseListeners() (func() error, error) {
 	if manager == nil || router == nil {
 		return nil, fmt.Errorf("cannot release existing sing-box listeners")
 	}
-	data, err := json.Marshal(buildConfig(s.cfg, s.nodeConfig, s.users, s.tls))
+	data, err := json.Marshal(s.buildConfig(s.nodeConfig, s.users, s.tls))
 	if err != nil {
 		return nil, fmt.Errorf("encode existing sing-box configuration: %w", err)
 	}
@@ -516,7 +516,7 @@ func (s *SingBox) reloadInboundsLocked(users []model.UserSpec) error {
 			}
 		}
 	}
-	cfgMap := buildConfig(s.cfg, s.nodeConfig, users, s.tls)
+	cfgMap := s.buildConfig(s.nodeConfig, users, s.tls)
 	data, err := json.Marshal(cfgMap)
 	if err != nil {
 		return fmt.Errorf("marshal config: %w", err)

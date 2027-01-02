@@ -20,7 +20,7 @@ import (
 // no fixed role, machine token or offline fallback. The ordinary panel
 // token authenticates a signed application, never a forwarding grant.
 func OrdinaryFront(c *cfg.Config) *Machine {
-	if c == nil || c.Machine != nil || c.Panel.MachineID != 0 || c.Panel.NodeID <= 0 || c.Panel.Token == "" || c.IsStandalone() || c.Offline != nil || c.Kernel.Type != "singbox" || c.Kernel.CustomConfig != "" || len(c.Kernel.CustomRoute) != 0 || len(c.Kernel.CustomOutbound) != 0 || c.Kernel.ConfigDir == "" {
+	if c == nil || c.Machine != nil || c.Panel.MachineID != 0 || c.Panel.NodeID <= 0 || c.Panel.Token == "" || c.IsStandalone() || c.Offline != nil || c.Kernel.Type != "singbox" || len(c.Kernel.CustomRoute) != 0 || len(c.Kernel.CustomOutbound) != 0 || c.Kernel.ConfigDir == "" {
 		return nil
 	}
 	for _, k := range []string{"XBOARD_SHARED_FRONT_FILE", "XBOARD_INDEPENDENT_FRONT_FILE", "XBOARD_DEDICATED_FILE", "XBOARD_DEDICATED_SS_FILE"} {
@@ -37,8 +37,15 @@ func OrdinaryFront(c *cfg.Config) *Machine {
 	if p != "" && p != "anytls" && p != "vless" && p != "shadowsocks" {
 		return nil
 	}
+	var dns *ordinaryDNS
+	if c.Kernel.CustomConfig != "" {
+		dns = readOrdinaryDNS(c.Kernel.CustomConfig)
+		if dns == nil {
+			return nil
+		}
+	}
 	scope := fmt.Sprintf("dx-ordinary-v1\n%s\n%d", base, c.Panel.NodeID)
-	return &Machine{ordinary: true, base: base, token: c.Panel.Token, node: c.Panel.NodeID, proto: p, role: "front", dir: filepath.Join(dir, "dx-ordinary-"+credentialKey(scope))}
+	return &Machine{ordinary: true, dns: dns, base: base, token: c.Panel.Token, node: c.Panel.NodeID, proto: p, role: "front", dir: filepath.Join(dir, "dx-ordinary-"+credentialKey(scope))}
 }
 
 // A second random seed lives under the same private directory. The existing

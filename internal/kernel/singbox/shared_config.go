@@ -27,7 +27,8 @@ func (s *SingBox) AttachShared(c *config.Config, r *dedicated.Runtime) {
 			return
 		}
 	}
-	if r == nil {
+	// Both the expanded node and the actual kernel must be eligible.
+	if r == nil && c != nil && s.cfg.Type == c.Kernel.Type && s.cfg.ConfigDir == c.Kernel.ConfigDir && s.cfg.CustomConfig == c.Kernel.CustomConfig && len(s.cfg.CustomRoute) == 0 && len(s.cfg.CustomOutbound) == 0 {
 		if m := dedicated.OrdinaryFront(c); m != nil {
 			s.shared = &sharedFront{sharedConfig: &sharedConfig{FrontID: c.Panel.NodeID}, machine: m, protocol: c.Panel.NodeType, fromNode: true}
 			return
@@ -76,4 +77,9 @@ func (s *SingBox) SharedFrontEnabled(n *model.NodeSpec) bool {
 		return n != nil && n.Protocol == s.shared.protocol && ((n.Protocol == "shadowsocks" && n.Cipher == "2022-blake3-aes-128-gcm" && n.Plugin == "" && n.PluginOpt == "" && n.ServerKey != "") || n.Protocol == "anytls" || (n.Protocol == "vless" && n.TLS == 2 && n.TLSSettings != nil && (n.Decryption == "" || n.Decryption == "none") && (n.Flow == "" || (s.shared.machine != nil && n.Flow == "xtls-rprx-vision")))) && (n.Network == "" || n.Network == "tcp") && n.ServerPort > 0 && !n.GetProxyProtocol() && (n.Multiplex == nil || !n.Multiplex.Enabled)
 	}
 	return s.shared != nil && n != nil && n.Protocol == "vless" && (n.Network == "" || n.Network == "tcp") && n.TLS == 2 && n.TLSSettings != nil && (n.Decryption == "" || n.Decryption == "none") && n.Flow == "" && n.ServerPort > 0 && n.ServerPort != s.shared.GatewayPort && !n.GetProxyProtocol() && (n.Multiplex == nil || !n.Multiplex.Enabled)
+}
+
+// PinnedOrdinaryDNS is set only after attachment validated the entire file.
+func (s *SingBox) PinnedOrdinaryDNS() bool {
+	return s.shared != nil && s.shared.fromNode && s.cfg.CustomConfig != ""
 }

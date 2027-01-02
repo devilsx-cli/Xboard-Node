@@ -192,6 +192,9 @@ func (s *Service) Run(ctx context.Context) error {
 		return fixed.Run(ctx)
 	} else if sb, ok := s.kernel.(*singbox.SingBox); ok {
 		sb.AttachShared(s.cfg, fixed)
+		if cp, ok := s.source.(*controlplane.PanelControlPlane); ok && sb.PinnedOrdinaryDNS() {
+			cp.UseDNSOnlySnapshot()
+		}
 	}
 	// Start cert manager (handles auto-TLS or manual cert verification)
 	if err := s.cert.Start(ctx); err != nil {

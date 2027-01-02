@@ -32,6 +32,13 @@ func NewPanelControlPlane(panelCfg config.PanelConfig, wsCfg config.WSConfig, kc
 	}
 }
 
+// UseDNSOnlySnapshot is called before bootstrap. The kernel has pinned a
+// DNS-only file: it contributes no outbound tags. REST and WS validation
+// must not discover new tags (or parse errors) from a later replacement.
+func (p *PanelControlPlane) UseDNSOnlySnapshot() {
+	p.kcfg.CustomConfig = ""
+}
+
 func (p *PanelControlPlane) SupportsPolling() bool       { return true }
 func (p *PanelControlPlane) SupportsDiscovery() bool     { return true }
 func (p *PanelControlPlane) SupportsReporting() bool     { return true }

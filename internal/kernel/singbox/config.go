@@ -21,6 +21,11 @@ import (
 type M = map[string]interface{}
 
 func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
+	return (&SingBox{cfg: kcfg}).buildConfig(nc, users, tc)
+}
+
+func (s *SingBox) buildConfig(nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
+	kcfg := s.cfg
 	var outbounds []M
 	tags := make(map[string]bool)
 
@@ -75,7 +80,11 @@ func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.Use
 		}
 	}
 
-	mergeCustomSingbox(cfg, kcfg)
+	if s.PinnedOrdinaryDNS() {
+		cfg["dns"] = s.shared.machine.OrdinaryDNS()
+	} else {
+		mergeCustomSingbox(cfg, kcfg)
+	}
 	mergePanelDNS(cfg, nc.Routes)
 	return cfg
 }

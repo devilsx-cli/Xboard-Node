@@ -27,6 +27,7 @@ import (
 // Machine supervises a native Machine or an ordinary listener.
 // The ordinary control-plane token never travels on a plugin request.
 type Machine struct {
+	dns                           *ordinaryDNS
 	ordinary                      bool
 	base, token, proto, role, dir string
 	mid, node                     int
